@@ -1,0 +1,272 @@
+name: Release firmware
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-firmware-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build GW040-NS images
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      G040NS_BOB_B64: ${{ secrets.G040NS_BOB_B64 }}
+      G040NS_EEPROM_B64: ${{ secrets.G040NS_EEPROM_B64 }}
+      G040NS_NPU_DATA_B64: ${{ secrets.G040NS_NPU_DATA_B64 }}
+      G040NS_NPU_RV32_B64: ${{ secrets.G040NS_NPU_RV32_B64 }}
+      G040NS_MAC_GDM1: ${{ secrets.G040NS_MAC_GDM1 }}
+      G040NS_MAC_GDM2: ${{ secrets.G040NS_MAC_GDM2 }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out board support repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h
+
+      - name: Validate per-device secrets
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$*"; exit 1; }
+          mkdir -p .g040ns-private
+          chmod 700 .g040ns-private
+
+          decode() {
+            local var="$1" out="$2" val
+            val="${!var:-}"
+            [ -n "$val" ] || die "Missing repository secret ${var}. Configure the secrets listed in docs/ci.md."
+            printf '%s' "$val" | base64 -d > "$out" || die "Secret ${var} is not valid base64."
+            chmod 600 "$out"
+          }
+
+          decode G040NS_BOB_B64 .g040ns-private/g040ns-en7571-bob.bin
+          decode G040NS_EEPROM_B64 .g040ns-private/en7523-vnpt-g040-ns-mt7916-eeprom.bin
+          decode G040NS_NPU_DATA_B64 .g040ns-private/en7523_npu_data.bin
+          decode G040NS_NPU_RV32_B64 .g040ns-private/en7523_npu_rv32.bin
+
+          [ "$(stat -c%s .g040ns-private/g040ns-en7571-bob.bin)" -eq 225 ] \
+            || die "G040NS_BOB_B64 must decode to exactly 225 bytes."
+          [ "$(stat -c%s .g040ns-private/en7523-vnpt-g040-ns-mt7916-eeprom.bin)" -eq 4096 ] \
+            || die "G040NS_EEPROM_B64 must decode to exactly 4096 bytes."
+          [ -s .g040ns-private/en7523_npu_data.bin ] \
+            || die "G040NS_NPU_DATA_B64 decoded empty."
+          [ -s .g040ns-private/en7523_npu_rv32.bin ] \
+            || die "G040NS_NPU_RV32_B64 decoded empty."
+
+          for var in G040NS_MAC_GDM1 G040NS_MAC_GDM2; do
+            val="${!var:-}"
+            [ -n "$val" ] || die "Missing repository secret ${var}. Configure the secrets listed in docs/ci.md."
+            [[ "$val" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] \
+              || die "${var} must be a MAC address like aa:bb:cc:dd:ee:ff."
+          done
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex gawk gettext git unzip file cpio \
+            libncurses-dev zlib1g-dev libssl-dev libelf-dev libfdt-dev \
+            libgmp-dev libmpc-dev libmpfr-dev \
+            python3 python3-setuptools python3-pyelftools \
+            rsync subversion swig time xsltproc libxml-parser-perl \
+            wget curl xz-utils bzip2 patch diffstat \
+            device-tree-compiler squashfs-tools ccache libglib2.0-dev
+
+      - name: Fetch pinned OpenWrt source
+        env:
+          OPENWRT_MIRROR: ${{ vars.OPENWRT_MIRROR }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=scripts/pin.env
+          . ./scripts/pin.env
+          git init owrt
+          git -C owrt remote add origin "${OPENWRT_MIRROR:-https://github.com/Sirherobrine23/openwrt.git}"
+          git -C owrt fetch --depth 1 origin "$OPENWRT_COMMIT"
+          git -C owrt checkout FETCH_HEAD
+          test "$(git -C owrt rev-parse HEAD)" = "$OPENWRT_COMMIT"
+          cp scripts/feeds.conf owrt/feeds.conf
+          (
+            cd owrt
+            ./scripts/feeds update -a
+            ./scripts/feeds install -a
+          )
+
+      - name: Cache OpenWrt downloads and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            owrt/dl
+            owrt/.ccache
+          key: owrt-${{ hashFiles('scripts/pin.env', 'scripts/feeds.conf') }}-${{ github.run_id }}
+          restore-keys: |
+            owrt-${{ hashFiles('scripts/pin.env', 'scripts/feeds.conf') }}-
+
+      - name: Apply board overlay and per-device values
+        env:
+          G040NS_MAC_GDM1: ${{ secrets.G040NS_MAC_GDM1 }}
+          G040NS_MAC_GDM2: ${{ secrets.G040NS_MAC_GDM2 }}
+        run: |
+          set -euo pipefail
+          ./scripts/apply-overlay.sh owrt
+          cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab-nand.dtsi \
+            owrt/target/linux/airoha/dts/
+          cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab.dts \
+            owrt/target/linux/airoha/dts/
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          def crc32c(data: bytes) -> int:
+              crc = 0xFFFFFFFF
+              for b in data:
+                  crc ^= b
+                  for _ in range(8):
+                      crc = (crc >> 1) ^ 0x82F63B78 if (crc & 1) else (crc >> 1)
+              return crc ^ 0xFFFFFFFF
+
+          bob = Path(".g040ns-private/g040ns-en7571-bob.bin").read_bytes()
+          assert len(bob) == 225
+          crc = crc32c(bob)
+
+          def to_dts_bytes(mac: str) -> str:
+              return "[" + " ".join(mac.lower().split(":")) + "]"
+
+          mac1 = to_dts_bytes(os.environ["G040NS_MAC_GDM1"])
+          mac2 = to_dts_bytes(os.environ["G040NS_MAC_GDM2"])
+
+          for rel in (
+              "target/linux/airoha/dts/en7523-vnpt-g040-ns.dts",
+              "target/linux/airoha/dts/en7523-vnpt-g040-ns-ab.dts",
+          ):
+              path = Path("owrt") / rel
+              text = path.read_text(encoding="utf-8")
+              if "[02 00 00 00 00 01]" in text:
+                  text = text.replace("[02 00 00 00 00 01]", mac1)
+              if "[02 00 00 00 00 02]" in text:
+                  text = text.replace("[02 00 00 00 00 02]", mac2)
+              text, n = re.subn(
+                  r"(airoha,bob-crc32c\s*=\s*<)0x[0-9a-fA-F]+(>;)",
+                  rf"\g<1>0x{crc:08x}\g<2>",
+                  text,
+              )
+              if n != 1:
+                  raise SystemExit(f"{path}: expected exactly one airoha,bob-crc32c property, got {n}")
+              if "[02 00 00 00 00 0" in text or "airoha,bob-crc32c = <0x00000000>" in text:
+                  raise SystemExit(f"{path}: placeholder MAC or BOB CRC still present")
+              path.write_text(text, encoding="utf-8")
+          Path("owrt/.config").write_text(
+              "CONFIG_TARGET_airoha=y\n"
+              "CONFIG_TARGET_airoha_en7523=y\n"
+              "CONFIG_TARGET_airoha_en7523_DEVICE_vnpt_g040_ns=y\n"
+              "CONFIG_CCACHE=y\n",
+              encoding="utf-8",
+          )
+          print("Patched per-device DTS values (BOB CRC32C matches the decoded BOB)")
+          PY
+
+      - name: Build firmware
+        run: |
+          set -euo pipefail
+          ./scripts/build-firmware.sh owrt
+          ./scripts/build-ab-images.py owrt --out dist/ab
+          (
+            cd dist/ab
+            sha256sum openwrt-* en7523-vnpt-g040-ns-ab.dtb > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Prepare release notes
+        id: release
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          SHORT_SHA=$(git rev-parse --short=12 HEAD)
+          TAG="build-${SHORT_SHA}"
+          TITLE=$(git log -1 --pretty=%s)
+
+          PREV_TAG=""
+          while IFS= read -r candidate; do
+            if [ -n "$candidate" ] && [ "$candidate" != "$TAG" ]; then
+              PREV_TAG="$candidate"
+              break
+            fi
+          done < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName --jq '.[].tagName')
+
+          OLD_SHA=""
+          if [ -n "$PREV_TAG" ]; then
+            OLD_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${PREV_TAG}" --jq .sha)
+          fi
+
+          {
+            echo "## ${TITLE}"
+            echo
+            echo "**Commit:** \`${HEAD_SHA}\` — ${TITLE}"
+            if [ -n "$OLD_SHA" ]; then
+              echo "**Changelog:** \`${OLD_SHA:0:12}\` → \`${HEAD_SHA:0:12}\`"
+            else
+              echo "**Changelog:** initial release → \`${HEAD_SHA:0:12}\`"
+            fi
+            echo
+            echo "### Commits"
+            echo
+            if [ -n "$OLD_SHA" ]; then
+              git log --pretty=format:'- `%h` %s' "${OLD_SHA}..HEAD"
+            else
+              git log --pretty=format:'- `%h` %s' HEAD
+            fi
+            echo
+            echo
+            echo "### Artifacts"
+            echo
+            echo "Option B dual-slot images with per-slot budgets (4.25 MiB kernel, 8.25 MiB rootfs):"
+            echo "- kernel FIT, SquashFS rootfs, combined sysupgrade, RAM installer FIT + 16 MiB padded copy"
+            echo "- \`SHA256SUMS.txt\` and the Option B DTB"
+            echo
+            echo "Read \`docs/flashing.md\` before flashing: only write the inactive slot and never touch \`mtd0\`, \`reservearea\`, or the BMT pool."
+          } > release-notes.md
+          cat release-notes.md
+
+          {
+            echo "tag=${TAG}"
+            echo "title=${TITLE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub release
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          TITLE: ${{ steps.release.outputs.title }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            dist/ab/openwrt-airoha-en7523-vnpt_g040_ns-ab-kernel.itb
+            dist/ab/openwrt-airoha-en7523-vnpt_g040_ns-ab-rootfs.squashfs
+            dist/ab/openwrt-airoha-en7523-vnpt_g040_ns-ab-squashfs-sysupgrade.bin
+            dist/ab/openwrt-airoha-en7523-vnpt_g040_ns-ab-installer-initramfs.itb
+            dist/ab/openwrt-airoha-en7523-vnpt_g040_ns-ab-installer-kernel16m.bin
+            dist/ab/en7523-vnpt-g040-ns-ab.dtb
+            dist/ab/SHA256SUMS.txt
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --target "$(git rev-parse HEAD)" \
+              --title "$TITLE" \
+              --notes-file release-notes.md
+          fi

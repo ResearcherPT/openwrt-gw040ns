@@ -32,6 +32,7 @@ __pycache__/
 *secret*
 
 # OpenWrt build trees cloned inside the checkout
+owrt/
 owrt-build/
 owrt-kernel-check/
 

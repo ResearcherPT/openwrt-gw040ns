@@ -325,7 +325,7 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
-    ap.add_argument("tree", nargs="?", default="openwrt", help="prepared OpenWrt build tree")
+    ap.add_argument("tree", nargs="?", default="owrt", help="prepared OpenWrt build tree")
     ap.add_argument("--out", help="output directory (default: dist/ab)")
     ap.add_argument("--dts", help="per-device Option B DTS in the build tree")
     ap.add_argument("--dtb", help="prebuilt Option B DTB (skips dtc compile)")

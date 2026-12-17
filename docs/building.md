@@ -15,13 +15,21 @@
 `scripts/pin.env` records the revision this overlay is developed against:
 
 ```
-OPENWRT_REPO=https://sirherobrine23.com.br/airoha_en7523/openwrt.git
+OPENWRT_MIRROR=https://github.com/Sirherobrine23/openwrt.git
 OPENWRT_COMMIT=3608baec563527029f5ee51d4034b2cb38725f15   # 2026-07-11, kernel 6.18
 ```
 
+The original upstream branch no longer advertises that pinned SHA (its web
+frontend is behind Anubis and the old branch was rewritten), but the GitHub
+mirror still serves the commit by SHA.  Fetch just that commit into `owrt/`
+(ignored by git in this repository):
+
 ```sh
-git clone https://sirherobrine23.com.br/airoha_en7523/openwrt.git openwrt
-git -C openwrt checkout 3608baec563527029f5ee51d4034b2cb38725f15
+. ./scripts/pin.env
+git init owrt
+git -C owrt remote add origin "$OPENWRT_MIRROR"
+git -C owrt fetch --depth 1 origin "$OPENWRT_COMMIT"
+git -C owrt checkout FETCH_HEAD
 ```
 
 A drifted tree fails `git apply --check` instead of silently producing an
@@ -33,17 +41,14 @@ image with half the board support.
 Copy it into the tree before updating:
 
 ```sh
-cp scripts/feeds.conf openwrt/feeds.conf
-cd openwrt
-./scripts/feeds update -a
-./scripts/feeds install -a
-cd ..
+cp scripts/feeds.conf owrt/feeds.conf
+(cd owrt && ./scripts/feeds update -a && ./scripts/feeds install -a)
 ```
 
 ## 3. Apply the board support
 
 ```sh
-./scripts/apply-overlay.sh openwrt
+./scripts/apply-overlay.sh owrt
 ```
 
 The script:
@@ -59,14 +64,14 @@ The script:
 ## 4. Configure and build
 
 ```sh
-./scripts/build-firmware.sh openwrt
+./scripts/build-firmware.sh owrt
 ```
 
 The wrapper selects `CONFIG_TARGET_airoha_en7523_DEVICE_vnpt_g040_ns=y`,
 runs `make defconfig`, verifies the symbol survived, then runs
 `make -j$(nproc) world`.
 
-Typical artifacts in `openwrt/bin/targets/airoha/en7523/`:
+Typical artifacts in `owrt/bin/targets/airoha/en7523/`:
 
 | Artifact | Size on the reference tree | Notes |
 |---|---|---|
@@ -82,11 +87,11 @@ tree and run the A/B builder:
 
 ```sh
 cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab-nand.dtsi \
-   openwrt/target/linux/airoha/dts/
+   owrt/target/linux/airoha/dts/
 cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab.dts \
-   openwrt/target/linux/airoha/dts/
+   owrt/target/linux/airoha/dts/
 # edit the copied DTS: real MACs + airoha,bob-crc32c for this unit
-./scripts/build-ab-images.py openwrt
+./scripts/build-ab-images.py owrt
 ```
 
 The builder writes into `dist/ab/` by default:

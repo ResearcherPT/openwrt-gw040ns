@@ -10,6 +10,7 @@
 | [`wifi.md`](wifi.md) | MT7916/MT7915, mt76 LED patches, private EEPROM/BOB |
 | [`pon.md`](pon.md) | clean-room xPON stack, QDMA endpoint, OMCI, optical safety |
 | [`services.md`](services.md) | Tor guard, AdGuard Home port 53, dnsmasq 5354, statistics |
+| [`ci.md`](ci.md) | GitHub Actions build/release workflow and required secrets |
 
 ## Conventions used in this repository
 

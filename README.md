@@ -35,6 +35,7 @@ a full NAND backup.
 
 ```
 .
+├── .github/workflows/build.yml   CI build + GitHub release of the images
 ├── docs/                         board notes and operational guides
 ├── scripts/
 │   ├── pin.env                   pinned OpenWrt revision and slot budgets
@@ -69,10 +70,15 @@ They are required to compile this board but must never be published.  See
 ## Building
 
 ```sh
-git clone https://sirherobrine23.com.br/airoha_en7523/openwrt.git openwrt
-git -C openwrt checkout "$(sed -n 's/^OPENWRT_COMMIT="\(.*\)"/\1/p' scripts/pin.env)"
-./scripts/apply-overlay.sh openwrt
-./scripts/build-firmware.sh openwrt
+. ./scripts/pin.env
+git init owrt
+git -C owrt remote add origin "$OPENWRT_MIRROR"
+git -C owrt fetch --depth 1 origin "$OPENWRT_COMMIT"
+git -C owrt checkout FETCH_HEAD
+cp scripts/feeds.conf owrt/feeds.conf
+(cd owrt && ./scripts/feeds update -a && ./scripts/feeds install -a)
+./scripts/apply-overlay.sh owrt
+./scripts/build-firmware.sh owrt
 ```
 
 The device profile `vnpt_g040_ns` is selected automatically.  The build
@@ -81,7 +87,9 @@ To produce the Option B dual-slot kernel, SquashFS rootfs, combined
 sysupgrade and 16 MiB installer images, run:
 
 ```sh
-./scripts/build-ab-images.py openwrt
+# copy openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab*.{dts,dtsi}
+# into owrt/target/linux/airoha/dts/ and set the unit's MACs + BOB CRC first
+./scripts/build-ab-images.py owrt
 ```
 
 That step needs the per-device Option B DTS (with your unit's MACs and
@@ -89,6 +97,11 @@ That step needs the per-device Option B DTS (with your unit's MACs and
 `.g040ns-private/`.  See [`docs/building.md`](docs/building.md) for feeds,
 the NAND partition maps, and the Option B slot budgets (4.25 MiB kernel +
 8.25 MiB rootfs per slot, 84 MiB shared UBI).
+
+The GitHub Actions workflow in `.github/workflows/build.yml` runs the same
+flow and publishes the A/B images as a GitHub release on every push to
+`master`.  It reads the per-device blobs, MACs and BOB from repository
+secrets; see [`docs/ci.md`](docs/ci.md) for the secret names and setup.
 
 ## Flashing
 
@@ -113,6 +126,7 @@ Read [`docs/flashing.md`](docs/flashing.md) first.  In short:
 * [`docs/wifi.md`](docs/wifi.md) — MT7916/MT7915 patches and private blobs
 * [`docs/pon.md`](docs/pon.md) — xPON, QDMA, OMCI and optical safety
 * [`docs/services.md`](docs/services.md) — Tor guard, AdGuard Home, statistics
+* [`docs/ci.md`](docs/ci.md) — GitHub Actions build/release workflow and secrets
 
 ## License
 

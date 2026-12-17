@@ -45,11 +45,11 @@ builder after `scripts/build-firmware.sh`:
 
 ```sh
 cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab-nand.dtsi \
-   /path/to/openwrt/target/linux/airoha/dts/
+   owrt/target/linux/airoha/dts/
 cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab.dts \
-   /path/to/openwrt/target/linux/airoha/dts/
-# edit /path/to/openwrt/target/linux/airoha/dts/en7523-vnpt-g040-ns-ab.dts
-./scripts/build-ab-images.py /path/to/openwrt
+   owrt/target/linux/airoha/dts/
+# edit owrt/target/linux/airoha/dts/en7523-vnpt-g040-ns-ab.dts
+./scripts/build-ab-images.py owrt
 ```
 
 The builder compiles the DTB, extracts the pure kernel FIT from the tree's
