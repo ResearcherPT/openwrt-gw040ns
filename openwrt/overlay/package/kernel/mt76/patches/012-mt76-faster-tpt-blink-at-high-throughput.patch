@@ -1,0 +1,20 @@
+From: GW040-NS local build fix
+Subject: [PATCH] mt76: add a faster tpt blink tier for very high throughput
+
+The stock table stops at 300 Mbit/s (50 ms blink), so anything from a
+300 Mbit/s flow up to gigabit blinks at the same rate.  Add one faster
+tier so the front-panel WLAN LEDs visibly speed up on high-rate traffic.
+
+The hardware tick is 10 ms: blink_time is halved into an on and an off
+delay, and each is floored to whole ticks (mt7915 TO_HW_TICK, minimum
+one tick).  300 Mbit/s therefore gives 20 ms/20 ms, and 30 ms here gives
+the fastest step the hardware can produce, 10 ms/10 ms.  Values between
+30 and 50 ms all collapse to 20 ms/20 ms, so only one extra tier is
+meaningful below the existing 300 Mbit/s entry.
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -156,4 +156,5 @@
+ 	{ .throughput = 300 * 1024, .blink_time =  50 },
++	{ .throughput = 600 * 1024, .blink_time =  30 },
+ };

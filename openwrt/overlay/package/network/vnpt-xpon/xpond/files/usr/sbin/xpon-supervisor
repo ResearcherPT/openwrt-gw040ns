@@ -1,0 +1,130 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Mỗi instance sở hữu trọn vòng đời identity -> QDMA -> quang -> xpond.
+# Khi transport/OMCI thoát, cleanup luôn đóng quang trước khi procd respawn.
+
+control_interface="$1"
+data_interface="$2"
+identity="${3:-/etc/xpond/identity}"
+child_pid=
+terminating=0
+ready_fifo=/var/run/xpond/transport-ready
+wan_ready=0
+start_attempt=1
+start_delay=2
+start_ok=0
+
+cleanup() {
+	if [ -n "$child_pid" ]; then
+		kill "$child_pid" >/dev/null 2>&1
+		wait "$child_pid" >/dev/null 2>&1
+		child_pid=
+	fi
+	/usr/sbin/xponctl stop >/dev/null 2>&1
+	ip link set dev "$data_interface" down >/dev/null 2>&1
+	ip link set dev "$control_interface" down >/dev/null 2>&1
+}
+
+terminate() {
+	terminating=1
+	if [ -n "$child_pid" ]; then
+		kill "$child_pid" >/dev/null 2>&1
+	fi
+}
+
+trap terminate INT TERM
+trap cleanup EXIT
+
+logger -t xpond "supervisor: begin control=$control_interface data=$data_interface tx=off"
+if [ ! -f "$identity" ]; then
+	logger -t xpond "không khởi động: thiếu identity root-only"
+	exit 1
+fi
+# Không phát quang nếu adapter WAN chưa thực sự lắng nghe trên socket
+# root-only. START=94/95 chỉ sắp thứ tự gọi init script, không bảo đảm daemon
+# xpon-wan đã bind socket trước khi supervisor được exec. Chờ hữu hạn để đóng
+# race cold-boot/restart; suốt thời gian này identity chưa nạp và TX vẫn OFF.
+# Phép probe chỉ connect/close, không tạo candidate hay thay đổi netifd; xpond
+# sẽ kiểm tra lại inode socket và đồng bộ handoff sau mỗi restart.
+wan_wait=0
+logger -t xpond "supervisor: stage=wan-preflight waiting socket"
+while [ "$wan_wait" -lt 10 ]; do
+	if /usr/sbin/xpond --wan-preflight >/dev/null 2>&1; then
+		wan_ready=1
+		break
+	fi
+	wan_wait=$((wan_wait + 1))
+	sleep 1
+done
+if [ "$wan_ready" -ne 1 ]; then
+	logger -t xpond "không khởi động: xpon-wan chưa sẵn sàng; giữ quang tắt"
+	exit 1
+fi
+logger -t xpond "supervisor: stage=wan-preflight ready"
+if ! /usr/sbin/xponctl identity "$identity"; then
+	logger -t xpond "không nạp được identity vào xPON driver"
+	exit 1
+fi
+logger -t xpond "supervisor: stage=identity loaded tx=off"
+if ! ip link set dev "$control_interface" up; then
+	logger -t xpond "không thể mở netdev $control_interface"
+	exit 1
+fi
+if ! ip link set dev "$data_interface" up; then
+	logger -t xpond "không thể mở netdev $data_interface; rollback QDMA"
+	exit 1
+fi
+logger -t xpond "supervisor: stage=netdev control+data up tx=off"
+mkdir -p -m 0700 /var/run/xpond || exit 1
+rm -f "$ready_fifo"
+if ! mkfifo -m 0600 "$ready_fifo"; then
+	logger -t xpond "không tạo được readiness channel root-only"
+	exit 1
+fi
+# Open read/write so neither endpoint blocks in open(2).  xpond inherits fd 3
+# and writes READY only after bind(AF_PACKET), UAPI v4 and capabilities pass.
+exec 3<>"$ready_fifo"
+rm -f "$ready_fifo"
+/usr/sbin/xpond --ready-fd 3 "$control_interface" "$data_interface" &
+child_pid=$!
+if ! IFS= read -r -t 10 ready <&3 || [ "$ready" != READY ]; then
+	logger -t xpond "xpond chưa attach OMCI/UAPI sau 10 giây; giữ quang tắt"
+	exit 1
+fi
+exec 3>&-
+logger -t xpond "supervisor: stage=transport OMCI/UAPI ready tx=off"
+# Giữ transport/netdev/QDMA sống qua một số lần START hữu hạn để một lỗi I2C
+# tạm thời không biến thành vòng Link Up/Down của toàn datapath.  Mọi nhánh lỗi
+# trong kernel đều đóng BEN/TX-disable và rollback trước khi trả về; vì vậy retry
+# không nới cổng an toàn quang.  Sau ba lần vẫn lỗi thì thoát một lần để procd áp
+# backoff dài, thay vì thrash mỗi 5 giây.
+while [ "$start_attempt" -le 3 ]; do
+	logger -t xpond "supervisor: stage=start attempt=$start_attempt/3"
+	if /usr/sbin/xponctl start; then
+		start_ok=1
+		break
+	fi
+	logger -t xpond "xPON driver từ chối START (lần $start_attempt/3)"
+	[ "$start_attempt" -lt 3 ] || break
+	sleep "$start_delay"
+	[ "$terminating" -eq 0 ] || exit 0
+	start_attempt=$((start_attempt + 1))
+	start_delay=$((start_delay * 4))
+done
+if [ "$start_ok" -ne 1 ]; then
+	logger -t xpond "START thất bại sau 3 lần; giữ quang tắt và chờ procd backoff"
+	exit 1
+fi
+logger -t xpond "supervisor: stage=start accepted; waiting O5/OMCC"
+wait "$child_pid"
+status=$?
+child_pid=
+logger -t xpond "supervisor: xpond exited status=$status terminating=$terminating"
+
+# procd stop là kết thúc có chủ ý; crash của xpond giữ mã lỗi để procd áp
+# chính sách respawn/backoff cho toàn transaction, không chỉ riêng daemon.
+if [ "$terminating" -eq 1 ]; then
+	exit 0
+fi
+exit "$status"

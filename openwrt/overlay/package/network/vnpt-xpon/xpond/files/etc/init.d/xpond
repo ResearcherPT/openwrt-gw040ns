@@ -1,0 +1,53 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=95
+USE_PROCD=1
+
+start_service() {
+	local enabled optical_enable interface data_interface
+
+	config_load xpond
+	config_get_bool enabled main enabled 0
+	config_get_bool optical_enable main optical_enable 0
+	config_get interface main interface omci
+	config_get data_interface main data_interface pon
+	[ "$enabled" -eq 1 ] || return 0
+	if [ "$optical_enable" -ne 1 ]; then
+		logger -t xpond "dịch vụ sẵn sàng, quang vẫn tắt (optical_enable=0)"
+		return 0
+	fi
+	# A PLOAM-only ONU is not a usable ONU.  Do not let an enabled UCI flag
+	# emit light before the xPON data-plane has supplied both real netdevs.
+	if ! ip link show dev "$interface" >/dev/null 2>&1; then
+		logger -t xpond "không khởi động: thiếu netdev $interface; giữ quang tắt"
+		return 1
+	fi
+	if ! ip link show dev "$data_interface" >/dev/null 2>&1; then
+		logger -t xpond "không khởi động: thiếu netdev $data_interface; giữ quang tắt"
+		return 1
+	fi
+	if [ ! -f /etc/xpond/identity ]; then
+		logger -t xpond "không khởi động: thiếu /etc/xpond/identity root-only"
+		return 1
+	fi
+	procd_open_instance
+	procd_set_param command /usr/sbin/xpon-supervisor \
+		"$interface" "$data_interface" /etc/xpond/identity
+	# Supervisor đã retry START tại chỗ mà không teardown QDMA; nếu cả ba lần
+	# đều lỗi, chờ 30 giây trước instance mới để tránh flap datapath/PPE.
+	procd_set_param respawn 3600 30 5
+	procd_set_param limits core="0"
+	procd_close_instance
+}
+
+stop_service() {
+	local interface data_interface
+
+	config_load xpond
+	config_get interface main interface omci
+	config_get data_interface main data_interface pon
+	/usr/sbin/xponctl stop >/dev/null 2>&1
+	ip link set dev "$data_interface" down >/dev/null 2>&1
+	ip link set dev "$interface" down >/dev/null 2>&1
+}

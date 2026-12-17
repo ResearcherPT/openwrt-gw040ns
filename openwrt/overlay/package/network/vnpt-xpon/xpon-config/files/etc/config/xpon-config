@@ -1,0 +1,20 @@
+# Backend lưu bền cho cấu hình xPON (identity + xpon-wan + xpond + wireless).
+#   backend: none — MẶC ĐỊNH AN TOÀN cho lần RAM-boot đầu: chỉ giữ trong RAM.
+#                   Sau khi kiểm chứng /proc/mtd, offset sysfs và BMT trên đúng
+#                   thiết bị, quản trị viên mới chủ động đổi sang mtd/auto/usb.
+#            auto — thử flash 'xpon-cfg' rồi fallback USB; chỉ dùng sau gate
+#                   NAND nói trên. Readback phát hiện lỗi nhưng không thể hoàn
+#                   tác một lần erase/write nếu mapping ban đầu bị hiểu sai.
+#            mtd  — chỉ flash (phân vùng OpenWrt-owned; TỪ CHỐI nhãn stock).
+#            usb  — file trên USB (không đụng NAND).
+#            none — chỉ RAM (không persist).
+#   mtd_label: nhãn phân vùng OpenWrt-owned (KHÔNG được trùng nhãn stock).
+#   usb_dir:   điểm mount USB để lưu file xpon-cfg.bin.
+config xpon-config 'main'
+	option backend 'none'
+	option mtd_label 'xpon-cfg'
+	option usb_dir '/mnt/xpon-cfg'
+	# Giữ 0 trong giai đoạn RAM-boot: restore identity/WAN nhưng luôn ép
+	# optical_enable=0. Chỉ xpon-config mới arm giá trị 1 sau khi người dùng
+	# xác nhận muốn tự START ở những lần boot kế tiếp.
+	option autostart_optical '0'

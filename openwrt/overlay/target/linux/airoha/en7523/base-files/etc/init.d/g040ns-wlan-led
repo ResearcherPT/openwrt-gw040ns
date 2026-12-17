@@ -1,0 +1,30 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# GW040-NS WLAN LED policy.
+#
+# mac80211's phyXtpt trigger counts every frame on the wiphy, and in a
+# WiFi-relay deployment the 2.4 GHz radio is simultaneously the AP and the
+# STA uplink that carries the WAN.  phy0tpt therefore blinked the 2.4 GHz
+# WLAN LED for 5 GHz internet traffic.  This service polls only the AP
+# netdev counters and drives the same hardware blink, so each WLAN LED
+# follows its own front-panel radio.
+#
+# Started after "led" (S96) so the UCI map is applied first and this daemon
+# has the final say on mt76-phy0/mt76-phy1.
+
+START=97
+STOP=10
+
+USE_PROCD=1
+PROG=/usr/libexec/g040ns-wlan-led
+
+start_service() {
+	procd_open_instance
+	procd_set_param command "$PROG"
+	# Recover from a crash; the helper is the only writer of these LEDs.
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}

@@ -1,0 +1,11 @@
+#!/bin/sh
+# GW040-NS: tinh chỉnh mạng thời gian chạy.
+#   - packet_steering: trải NAPI/softirq RX qua cả hai nhân A53.
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions.sh
+[ "$(board_name)" = "vnpt,g040-ns" ] || exit 0
+
+uci -q set network.@globals[0].packet_steering='1'
+uci -q commit network
+exit 0

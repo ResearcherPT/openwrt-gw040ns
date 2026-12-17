@@ -1,0 +1,31 @@
+# Tham chiếu kernel config cho NAND của GW040-NS.
+#
+# QUAN TRỌNG (đã kiểm 2026-08-04): TẤT CẢ symbol dưới đây ĐÃ =y sẵn trong base
+# target `target/linux/airoha/en7523/config-6.18` của nhánh downstream đang
+# build. Nghĩa là driver SPI-NAND + SNFI + BMT ĐÃ được biên dịch vào bản
+# initramfs; thứ DUY NHẤT trước đây còn thiếu là node flash trong device tree —
+# nay đã thêm qua #include "en7523-vnpt-g040-ns-nand.dtsi" trong DTS chính.
+# => KHÔNG cần thao tác gì thêm cho target en7523. File này chỉ để tham chiếu
+#    (và cho ai port sang target khác chưa bật sẵn). ĐỪNG nhét các symbol kernel
+#    này vào .config thiết bị — chúng thuộc target/linux/.../config-6.18.
+
+# Khung SPI-memory + SPI-NAND (base target: =y)
+CONFIG_SPI_MEM=y
+CONFIG_MTD_SPI_NAND=y
+
+# Controller SNFI của Airoha EN7523 (node spi0 "airoha,en7581-snand"). Tên
+# symbol đúng đã xác nhận trong config-6.18 = CONFIG_SPI_AIROHA_SNFI (base: =y).
+CONFIG_SPI_AIROHA_SNFI=y
+
+# Translation bad-block (BBT+BMT) cho NAND EcoNet/Airoha. Bắt buộc để offset
+# logic khớp stock; thiếu nó, đọc/ghi lệch khối và hỏng dữ liệu. (base: =y)
+CONFIG_MTD_NAND_MTK_BMT=y
+
+# Phân vùng cố định từ device tree (fixed-partitions). OpenWrt bật OF partition
+# parser mặc định; base target còn có SPLIT_FIRMWARE/SPLIT_FIT_FW (không dùng ở
+# đây vì ta không đặt nhãn "firmware").
+CONFIG_MTD_OF_PARTS=y
+
+# Tuỳ chọn: UBI nếu sau này chuyển sang rootfs-on-NAND (hướng genexis). Không
+# cần cho thiết kế hiện tại (initramfs + blob xpon-cfg nhỏ, ghi hiếm).
+# CONFIG_MTD_UBI=y

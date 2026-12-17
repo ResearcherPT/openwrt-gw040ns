@@ -1,0 +1,45 @@
+From: GW040-NS local build fix
+Subject: [PATCH] mt76: mt7915: re-apply LED GPIO mux after firmware start
+
+MT7916 firmware clears MT_LED_GPIO_MUX1 while the MAC/PHY is brought up,
+so the band LED routing programmed by mt7915_mac_init() during probe is
+lost.  The LED class devices (mt76-phy0/mt76-phy1) still exist and their
+triggers update MT_LED_CTRL/MT_LED_STATUS, but the band LED signals are
+no longer muxed to GPIO14/15, so the front-panel 2.4/5 GHz LEDs stay dark.
+
+Re-apply the LED GPIO mux at the end of mt7915_start(), after mt7915_run()
+has finished talking to the firmware.  mt7915_init_led_mux() is idempotent
+and still returns early when CONFIG_MT76_LEDS is disabled.
+---
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -554,7 +554,7 @@
+ 		mt76_set(dev, MT_AGG_ACR4(band), MT_AGG_ACR_PPDU_TXS2H);
+ }
+ 
+-static void
++void
+ mt7915_init_led_mux(struct mt7915_dev *dev)
+ {
+ 	if (!IS_ENABLED(CONFIG_MT76_LEDS))
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -103,6 +103,8 @@
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 	ret = mt7915_run(hw);
++	if (!ret)
++		mt7915_init_led_mux(dev);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return ret;
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -463,6 +463,7 @@
+ void mt7915_init_txpower(struct mt7915_phy *phy);
+ void mt7915_reset(struct mt7915_dev *dev);
+ int mt7915_run(struct ieee80211_hw *hw);
++void mt7915_init_led_mux(struct mt7915_dev *dev);
+ int mt7915_mcu_init(struct mt7915_dev *dev);
+ int mt7915_mcu_init_firmware(struct mt7915_dev *dev);
+ int mt7915_mcu_twt_agrt_update(struct mt7915_dev *dev,

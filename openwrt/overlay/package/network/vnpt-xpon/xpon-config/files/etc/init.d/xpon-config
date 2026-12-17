@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# Khôi phục cấu hình xPON đã persist (identity + xpon-wan) vào tmpfs của
+# initramfs, TRƯỚC khi xpon-wan (START=94) và xpond khởi động.
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=90
+STOP=00
+
+boot() {
+	[ -x /usr/sbin/xpon-config-store ] || return 0
+	# Chỉ khôi phục khi chưa có identity trong RAM (không đè cấu hình vừa nhập).
+	if [ ! -f /etc/xpond/identity ]; then
+		if /usr/sbin/xpon-config-store restore; then
+			logger -t xpon-config "đã khôi phục cấu hình persist"
+		else
+			logger -t xpon-config "không có cấu hình persist (hoặc backend=none)"
+		fi
+	fi
+}
+
+start() { boot; }

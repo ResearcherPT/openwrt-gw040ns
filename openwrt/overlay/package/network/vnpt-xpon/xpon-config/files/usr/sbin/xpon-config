@@ -1,0 +1,151 @@
+#!/bin/sh
+# xpon-config — nhập tay identity GPON + WAN cho OpenWrt GW040-NS, lưu bền
+# (persist) qua reboot của initramfs, rồi áp dụng.
+#
+# Chương trình CHỈ lưu và dùng giá trị người dùng nhập; nó KHÔNG tự đọc stock.
+# Cách lấy đúng từng giá trị: xem docs/g040ns-lay-thong-so-tu-stock.md.
+#
+# Bí mật (PLOAM password, PPPoE password) không in ra log; identity ghi mode
+# 0600 root-only; bản persist trên flash cũng chỉ root đọc.
+# SPDX-License-Identifier: GPL-2.0-only
+set -u
+
+IDENTITY=/etc/xpond/identity
+STORE=/usr/sbin/xpon-config-store
+
+die() { echo "Lỗi: $*" >&2; exit 1; }
+[ "$(id -u)" = "0" ] || die "xpon-config phải chạy bằng root"
+command -v uci >/dev/null 2>&1 || die "thiếu uci"
+
+ask() { # ask "prompt" default -> stdout
+	local p="$1" d="${2:-}" a
+	if [ -n "$d" ]; then printf '%s [%s]: ' "$p" "$d" >&2
+	else printf '%s: ' "$p" >&2; fi
+	read -r a
+	[ -n "$a" ] && echo "$a" || echo "$d"
+}
+ask_secret() { # ask_secret "prompt" -> stdout (không hiện)
+	local p="$1" a
+	printf '%s: ' "$p" >&2
+	stty -echo 2>/dev/null; read -r a; stty echo 2>/dev/null
+	printf '\n' >&2
+	echo "$a"
+}
+yesno() { # yesno "prompt" default(y/n) -> 0 nếu yes
+	local p="$1" d="${2:-n}" a
+	a=$(ask "$p (y/n)" "$d"); case "$a" in y|Y|yes|Yes) return 0;; *) return 1;; esac
+}
+
+echo "=== xpon-config: cấu hình xPON/WAN cho GW040-NS ==="
+echo "Nhập các giá trị lấy từ stock (xem tài liệu). Bỏ trống = giữ mặc định."
+echo
+
+# --- 1. Identity GPON (SN / PLOAM password / LOID) ---
+echo "--- Bước 1/3: Identity GPON ---"
+mkdir -p /etc/xpond
+chmod 0700 /etc/xpond 2>/dev/null
+if [ -f "$IDENTITY" ]; then
+	# Nếu identity cũ có quyền sai (vd bị chmod tay trước đây), sửa về
+	# root:root 0600 để xpon-doctor chấp nhận và để xpon-provision có thể
+	# ghi đè khi nhập lại (nó từ chối file có mode & 0077).
+	chown 0:0 "$IDENTITY" 2>/dev/null
+	chmod 0600 "$IDENTITY" 2>/dev/null
+	if yesno "Đã có identity. Nhập lại?" n; then
+		cp -p "$IDENTITY" "$IDENTITY.bak" 2>/dev/null
+		rm -f "$IDENTITY"
+	else
+		echo "Giữ identity hiện có."
+	fi
+fi
+if [ ! -f "$IDENTITY" ]; then
+	# xpon-provision tự validate SN/PLOAM/LOID và ghi 0600 root-only.
+	if yesno "Dùng CTC LOID? (VNPT thường KHÔNG)" n; then
+		xpon-provision --ctc-loid "$IDENTITY" || die "provision identity thất bại"
+	else
+		xpon-provision "$IDENTITY" || die "provision identity thất bại"
+	fi
+fi
+[ -f "$IDENTITY" ] || die "thiếu $IDENTITY sau provision"
+
+# --- 2. WAN (mode + PPPoE credentials) ---
+echo
+echo "--- Bước 2/3: WAN ---"
+echo "VLAN/tag do OLT cấp qua OMCI — KHÔNG nhập ở đây."
+mode=$(ask "WAN mode (pppoe/ipoe/static)" pppoe)
+case "$mode" in pppoe|ipoe|static) ;; *) die "mode không hợp lệ: $mode";; esac
+
+svc="veip_${mode}"
+# Bật globals, tắt mọi service khác, bật đúng service đã chọn.
+uci -q get xpon-wan.main >/dev/null 2>&1 || die "thiếu /etc/config/xpon-wan (gói xpon-wan)"
+uci set xpon-wan.main.enabled='1'
+for s in $(uci -q show xpon-wan | sed -n "s/^xpon-wan\.\([^.]*\)=service/\1/p"); do
+	uci set "xpon-wan.$s.enabled"='0'
+done
+uci -q get "xpon-wan.$svc" >/dev/null 2>&1 || die "thiếu service mẫu $svc trong xpon-wan"
+uci set "xpon-wan.$svc.enabled"='1'
+uci set "xpon-wan.$svc.owner"='veip'
+uci set "xpon-wan.$svc.service_id"='auto'
+uci set "xpon-wan.$svc.mode"="$mode"
+
+if [ "$mode" = "pppoe" ]; then
+	user=$(ask "PPPoE username")
+	[ -n "$user" ] || die "PPPoE username không được trống"
+	pass=$(ask_secret "PPPoE password")
+	[ -n "$pass" ] || die "PPPoE password không được trống"
+	uci set "xpon-wan.$svc.username"="$user"
+	uci set "xpon-wan.$svc.password"="$pass"
+	user=; pass=
+fi
+if yesno "Bật IPv6 (IA_PD)?" y; then uci set "xpon-wan.$svc.ipv6"='1'
+else uci set "xpon-wan.$svc.ipv6"='0'; fi
+uci commit xpon-wan
+
+# --- 2b. Bật control plane ONU (điều khiển quang) ---
+# An toàn: bật optical_enable sẽ CHO PHÉP phát burst quang ngay trong quá trình
+# activation trước O5. Chỉ bật khi identity đúng và đã nối đúng sợi quang.
+# Enabled=1 nhưng optical_enable=0 = sẵn sàng nhưng transmitter vẫn bị khóa.
+echo
+echo "--- Bước 2b/3: Bật ONU ---"
+uci -q get xpond.main >/dev/null 2>&1 || die "thiếu /etc/config/xpond (gói xpond)"
+uci set xpond.main.enabled='1'
+if yesno "Bật quang ngay (cho phép phát burst activation lên line PON)?" n; then
+	uci set xpond.main.optical_enable='1'
+	echo "Quang: BẬT; transmitter có thể phát burst activation trước O5."
+	if yesno "Tự động START quang ở các lần boot sau?" n; then
+		uci set xpon-config.main.autostart_optical='1'
+		echo "Autostart quang: ĐÃ ARM."
+	else
+		uci set xpon-config.main.autostart_optical='0'
+		echo "Autostart quang: TẮT; lần boot sau restore identity/WAN nhưng giữ TX off."
+	fi
+else
+	uci set xpond.main.optical_enable='0'
+	uci set xpon-config.main.autostart_optical='0'
+	echo "Quang: giữ TẮT. Bật sau: uci set xpond.main.optical_enable=1; uci commit xpond; /etc/init.d/xpond restart"
+fi
+uci commit xpond
+uci commit xpon-config
+
+# --- 3. Persist + áp dụng ---
+echo
+echo "--- Bước 3/3: Lưu bền + áp dụng ---"
+if [ -x "$STORE" ]; then
+	if "$STORE" save; then echo "Đã lưu bền cấu hình (persist)."
+	else echo "CẢNH BÁO: không lưu bền được — cấu hình chỉ tồn tại tới lần reboot." >&2; fi
+else
+	echo "CẢNH BÁO: thiếu $STORE — cấu hình chỉ trong RAM." >&2
+fi
+
+echo "Khởi động lại dịch vụ..."
+[ -x /etc/init.d/xpon-wan ] && /etc/init.d/xpon-wan restart 2>/dev/null
+[ -x /etc/init.d/xpond ] && /etc/init.d/xpond restart 2>/dev/null
+
+echo
+echo "=== Xong phần cấu hình local. Internet chỉ lên sau đủ các gate sau ==="
+echo "  1. xponctl status: state=O5 và OMCC hợp lệ"
+echo "  2. logread: có omci-rx/omci-response và xpon-graph committed"
+echo "  3. ubus call xpon.wan status: state=active, runtime_valid=true"
+echo "  4. Có netdev xps*, PPPoE/IPoE up và default route"
+echo "Kiểm tra tổng hợp: xpon-doctor --stage internet"
+echo "Log theo luồng: logread -f | grep -E 'xpon-(start|state|phy|ploam|omcc|graph|datapath|wan)|omci-(rx|response)'"
+echo "Nếu chưa cắm sợi/OLT chưa nhận ONU thì sẽ dừng trước O5 và ping báo Network unreachable."

@@ -1,0 +1,33 @@
+#!/bin/sh
+slot="a"
+for tok in $(cat /proc/cmdline 2>/dev/null); do
+	case "$tok" in
+		g040_slot=b|root=/dev/mtdblock5) slot="b" ;;
+		g040_slot=a|root=/dev/mtdblock3) slot="a" ;;
+	esac
+done
+
+if grep -q ' /overlay ubifs ' /proc/mounts 2>/dev/null; then
+	for arg in "$@"; do
+		if [ "$arg" = "-y" ]; then
+			mkdir -p "/overlay/slot_${slot}"
+			touch "/overlay/slot_${slot}/.reset_overlay"
+			sync
+			echo "/overlay/slot_${slot} will be wiped cleanly on next reboot."
+			exit 0
+		fi
+	done
+	printf "This will erase all settings and packages on active slot (%s). Are you sure? [N/y]\n" "$slot"
+	read -r ans
+	case "$ans" in
+		y|Y)
+			mkdir -p "/overlay/slot_${slot}"
+			touch "/overlay/slot_${slot}/.reset_overlay"
+			sync
+			echo "/overlay/slot_${slot} will be wiped cleanly on next reboot."
+			exit 0
+			;;
+		*) exit 1 ;;
+	esac
+fi
+exec /sbin/factoryreset "$@"

@@ -1,0 +1,43 @@
+# Build outputs and release artifacts.  These are reproducible and belong in a
+# release, not in git history.
+dist/
+out/
+build/
+bin/
+tmp/
+*.log
+*.orig
+*.rej
+__pycache__/
+*.pyc
+
+# Firmware and package artifacts
+*.bin
+*.itb
+*.img
+*.squashfs
+*.ko
+*.apk
+*.ipk
+*.manifest
+*.tar.gz
+*.tar.zst
+
+# Per-device private data.  Never commit BOB/EEPROM/NPU blobs, full-flash
+# dumps, stock firmware images, credentials, or extracted configuration.
+.g040ns-private/
+*.dump
+*.dec
+*credential*
+*secret*
+
+# OpenWrt build trees cloned inside the checkout
+owrt-build/
+owrt-kernel-check/
+
+# Editors and OS cruft
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

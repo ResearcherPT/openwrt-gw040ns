@@ -1,0 +1,48 @@
+From: GW040-NS local build fix
+Subject: [PATCH] mt76: mt7915: program LED mux on the 0x7906 MT7916
+
+The MT7916 main PCIe function identifies as 0x7906 (see is_mt7916()),
+but mt7915_init_led_mux() only matches the 0x7916 HIF id.  Normalize
+the id so the LED GPIO mux is actually programmed on this SoC.
+---
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -557,11 +557,19 @@
+ void
+ mt7915_init_led_mux(struct mt7915_dev *dev)
+ {
++	u32 chip = mt76_chip(&dev->mt76);
++
+ 	if (!IS_ENABLED(CONFIG_MT76_LEDS))
+ 		return;
+ 
++	/* This SoC exposes the MT7916 as PCI device 0x7906, while the
++	 * mux programming below was written against the 0x7916 HIF id.
++	 */
++	if (chip == 0x7906)
++		chip = 0x7916;
++
+ 	if (dev->dbdc_support) {
+-		switch (mt76_chip(&dev->mt76)) {
++		switch (chip) {
+ 		case 0x7915:
+ 			mt76_rmw_field(dev, MT_LED_GPIO_MUX2,
+ 				       GENMASK(11, 8), 4);
+@@ -584,7 +592,7 @@
+ 			break;
+ 		}
+ 	} else if (dev->mphy.leds.pin) {
+-		switch (mt76_chip(&dev->mt76)) {
++		switch (chip) {
+ 		case 0x7915:
+ 			mt76_rmw_field(dev, MT_LED_GPIO_MUX3,
+ 				       GENMASK(11, 8), 4);
+@@ -601,7 +609,7 @@
+ 			break;
+ 		}
+ 	} else {
+-		switch (mt76_chip(&dev->mt76)) {
++		switch (chip) {
+ 		case 0x7915:
+ 			mt76_rmw_field(dev, MT_LED_GPIO_MUX2,
+ 				       GENMASK(11, 8), 4);

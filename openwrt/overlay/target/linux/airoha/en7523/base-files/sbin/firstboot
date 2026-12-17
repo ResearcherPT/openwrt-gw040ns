@@ -1,0 +1,25 @@
+#!/bin/sh
+if grep -q ' /overlay ubifs ' /proc/mounts 2>/dev/null; then
+	for arg in "$@"; do
+		if [ "$arg" = "-y" ]; then
+			touch /overlay/.reset_overlay
+			sync
+			echo "/overlay will be wiped cleanly on next reboot."
+			exit 0
+		fi
+	done
+	printf "This will erase all settings and remove any installed packages. Are you sure? [N/y]\n"
+	read -r ans
+	case "$ans" in
+		y|Y)
+			touch /overlay/.reset_overlay
+			sync
+			echo "/overlay will be wiped cleanly on next reboot."
+			exit 0
+			;;
+		*)
+			exit 1
+			;;
+	esac
+fi
+exec /sbin/factoryreset "$@"

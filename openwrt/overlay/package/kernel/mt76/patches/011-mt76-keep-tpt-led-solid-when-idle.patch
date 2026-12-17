@@ -1,0 +1,19 @@
+From: GW040-NS local build fix
+Subject: [PATCH] mt76: keep the tpt LED solid until real traffic flows
+
+The first blink-table entry starts blinking as soon as one byte per
+second is counted, so background/management traffic makes the WLAN
+LEDs flicker nonstop.  Drop that entry: at or below 1 Mbit/s the
+trigger falls back to its solid-on default and only blinks for
+actual throughput.
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -145,7 +145,6 @@
+ };
+ 
+ static const struct ieee80211_tpt_blink mt76_tpt_blink[] = {
+-	{ .throughput =   0 * 1024, .blink_time = 334 },
+ 	{ .throughput =   1 * 1024, .blink_time = 260 },
+ 	{ .throughput =   5 * 1024, .blink_time = 220 },
+ 	{ .throughput =  10 * 1024, .blink_time = 190 },

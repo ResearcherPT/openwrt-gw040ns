@@ -1,0 +1,166 @@
+#!/bin/sh
+# xpon-config-store — lưu/khôi phục cấu hình xPON (identity + xpon-wan + xpond)
+# qua reboot của bản initramfs (rootfs là tmpfs nên tự mất). Quang chỉ được tự
+# START nếu `xpon-config.main.autostart_optical=1` đã được arm rõ ràng; payload
+# cũ thiếu cờ này luôn được khôi phục ở trạng thái optical_enable=0.
+#
+# Backend (UCI /etc/config/xpon-config):
+#   backend 'auto'  : ưu tiên flash nếu có phân vùng nhãn $mtd_label, else USB;
+#                     chỉ arm sau khi layout/BMT đã được kiểm chứng read-only.
+#   backend 'mtd'   : chỉ flash (phân vùng OpenWrt-owned; TỪ CHỐI phân vùng stock).
+#   backend 'usb'   : file trên USB.
+#   backend 'none'  : chỉ RAM (không persist).
+#
+# An toàn flash: chỉ ghi phân vùng có đúng nhãn OpenWrt-owned; danh sách nhãn
+# stock bị chặn tuyệt đối. NAND đi qua translation en75_bmt (BMT/BBT) nên đọc
+# ghi được ánh xạ đúng; ghi dùng công cụ `mtd` (erase+write nhận biết NAND).
+# SPDX-License-Identifier: GPL-2.0-only
+set -u
+
+MAGIC="XPONCFG1"
+IDENTITY=etc/xpond/identity           # tương đối / để tar -C /
+WAN=etc/config/xpon-wan
+XPOND=etc/config/xpond                 # cờ enabled/optical_enable của ONU
+STORECFG=etc/config/xpon-config        # policy arm autostart, không chứa secret
+WIRELESS=etc/config/wireless          # SSID/mật khẩu Wi-Fi người dùng đã đổi
+TMP=/tmp/.xpon-cfg.$$
+HDRSZ=64
+
+STOCK_LABELS="bootloader romfile kernel rootfs tclinux kernel_slave rootfs_slave tclinux_slave config userdata safedata reservearea"
+
+getopt() { local v; v=$(uci -q get "xpon-config.main.$1" 2>/dev/null); [ -n "$v" ] && echo "$v" || echo "$2"; }
+
+backend=$(getopt backend none)
+mtd_label=$(getopt mtd_label xpon-cfg)
+usb_dir=$(getopt usb_dir /mnt/xpon-cfg)
+
+log() { logger -t xpon-config-store "$*" 2>/dev/null; echo "$*" >&2; }
+cleanup() { rm -f "$TMP" "$TMP.p" 2>/dev/null; }
+trap cleanup EXIT
+
+is_stock_label() { local l; for l in $STOCK_LABELS; do [ "$1" = "$l" ] && return 0; done; return 1; }
+
+mtd_index() { # nhãn -> chỉ số mtd (vd 8) hoặc rỗng
+	sed -n "s/^mtd\([0-9]*\):[^\"]*\"$1\"\$/\1/p" /proc/mtd 2>/dev/null | head -1
+}
+
+build_payload() { # -> $TMP.p (header 64B + gzip(tar)); trả 1 nếu thiếu nguồn
+	[ -f "/$IDENTITY" ] || { log "thiếu /$IDENTITY"; return 1; }
+	local files="$IDENTITY"
+	[ -f "/$WAN" ]      && files="$files $WAN"
+	[ -f "/$XPOND" ]    && files="$files $XPOND"
+	[ -f "/$STORECFG" ] && files="$files $STORECFG"
+	[ -f "/$WIRELESS" ] && files="$files $WIRELESS"
+	( cd / && tar -cf - $files 2>/dev/null ) | gzip -c > "$TMP" 2>/dev/null
+	[ -s "$TMP" ] || { log "không tạo được payload"; return 1; }
+	local len; len=$(wc -c < "$TMP")
+	# header cố định 64 byte: "XPONCFG1 <len 10 chữ số>" pad space
+	printf '%-'"$HDRSZ"'s' "$MAGIC $(printf '%010d' "$len")" > "$TMP.p"
+	cat "$TMP" >> "$TMP.p"
+	return 0
+}
+
+extract_payload() { # đọc từ stdin-file $1 (đã dd), verify + giải nén vào /
+	local src="$1" hdr len
+	hdr=$(dd if="$src" bs=$HDRSZ count=1 2>/dev/null)
+	case "$hdr" in "$MAGIC "*) ;; *) log "header không hợp lệ"; return 1;; esac
+	len=$(echo "$hdr" | awk '{print $2}' | sed 's/^0*//'); [ -n "$len" ] || len=0
+	[ "$len" -gt 0 ] 2>/dev/null || { log "độ dài payload sai"; return 1; }
+	dd if="$src" bs=1 skip=$HDRSZ count="$len" 2>/dev/null > "$TMP" || return 1
+	gzip -t < "$TMP" 2>/dev/null || { log "payload hỏng (gzip)"; return 1; }
+	# Khôi phục an toàn: giải vào / , giữ quyền 0600 của identity.
+	mkdir -p /etc/xpond; chmod 0700 /etc/xpond 2>/dev/null
+	gzip -dc < "$TMP" 2>/dev/null | ( cd / && tar -xf - ) 2>/dev/null || return 1
+	chmod 0600 "/$IDENTITY" 2>/dev/null
+	# Một archive cũ có thể chứa optical_enable=1 nhưng chưa có policy arm.
+	# Fail closed trước khi init script xpond (START=95) có cơ hội phát burst.
+	local autostart
+	autostart=$(uci -q get xpon-config.main.autostart_optical 2>/dev/null)
+	if [ "$autostart" != 1 ]; then
+		uci -q set xpond.main.optical_enable='0' >/dev/null 2>&1 || return 1
+		uci -q commit xpond >/dev/null 2>&1 || return 1
+		log "đã khôi phục identity/WAN; giữ quang tắt vì autostart chưa được arm"
+	fi
+	return 0
+}
+
+# ---- flash backend ----
+mtd_save() {
+	local idx; idx=$(mtd_index "$mtd_label")
+	[ -n "$idx" ] || { log "flash: không thấy phân vùng nhãn '$mtd_label'"; return 1; }
+	if is_stock_label "$mtd_label"; then log "flash: TỪ CHỐI ghi phân vùng stock '$mtd_label'"; return 1; fi
+	command -v mtd >/dev/null 2>&1 || { log "flash: thiếu công cụ 'mtd'"; return 1; }
+	build_payload || return 1
+	local psz; psz=$(wc -c < "$TMP.p")
+	log "flash: ghi $psz byte vào mtd$idx ('$mtd_label')"
+	mtd -q erase "$mtd_label" >/dev/null 2>&1
+	mtd -q write "$TMP.p" "$mtd_label" >/dev/null 2>&1 || { log "flash: mtd write lỗi"; return 1; }
+	# Ghi rồi đọc lại đối chiếu: bắt lỗi ghi, phân vùng read-only/lệch map.
+	dd if="/dev/mtdblock$idx" bs=1 count="$psz" 2>/dev/null > "$TMP.v"
+	if ! cmp -s "$TMP.p" "$TMP.v"; then
+		rm -f "$TMP.v"; log "flash: readback KHÔNG khớp — huỷ dùng flash"; return 1
+	fi
+	rm -f "$TMP.v"
+	return 0
+}
+mtd_restore() {
+	local idx; idx=$(mtd_index "$mtd_label"); [ -n "$idx" ] || return 1
+	is_stock_label "$mtd_label" && return 1
+	dd if="/dev/mtdblock$idx" of="$TMP.rd" bs=65536 count=1 2>/dev/null || return 1
+	extract_payload "$TMP.rd"; local r=$?; rm -f "$TMP.rd"; return $r
+}
+
+# ---- usb backend ----
+usb_mount() { # thử mount USB đầu tiên -> $usb_dir ; echo dir nếu OK
+	mkdir -p "$usb_dir" 2>/dev/null
+	if grep -q " $usb_dir " /proc/mounts 2>/dev/null; then echo "$usb_dir"; return 0; fi
+	local d
+	for d in /dev/sda1 /dev/sda /dev/sdb1 /dev/sdb; do
+		[ -b "$d" ] || continue
+		mount -t auto -o rw,sync "$d" "$usb_dir" 2>/dev/null && { echo "$usb_dir"; return 0; }
+	done
+	return 1
+}
+usb_save() {
+	local d; d=$(usb_mount) || { log "usb: không mount được thiết bị"; return 1; }
+	build_payload || return 1
+	cp "$TMP.p" "$d/xpon-cfg.bin" 2>/dev/null && sync && { chmod 0600 "$d/xpon-cfg.bin"; return 0; }
+	log "usb: ghi lỗi"; return 1
+}
+usb_restore() {
+	local d; d=$(usb_mount) || return 1
+	[ -f "$d/xpon-cfg.bin" ] || return 1
+	extract_payload "$d/xpon-cfg.bin"
+}
+
+do_save() {
+	case "$backend" in
+	none) log "backend=none: không persist"; return 1;;
+	mtd)  mtd_save;;
+	usb)  usb_save;;
+	auto) mtd_save || usb_save;;
+	*) log "backend lạ: $backend"; return 1;;
+	esac
+}
+do_restore() {
+	case "$backend" in
+	none) return 1;;
+	mtd)  mtd_restore;;
+	usb)  usb_restore;;
+	auto) mtd_restore || usb_restore;;
+	*) return 1;;
+	esac
+}
+
+case "${1:-}" in
+	save)    do_save;;
+	restore) do_restore;;
+	status)
+		echo "backend=$backend mtd_label=$mtd_label usb_dir=$usb_dir"
+		echo "phân vùng flash: $(mtd_index "$mtd_label" | sed 's/^/mtd/;s/^mtd$/(không có)/')"
+		is_stock_label "$mtd_label" && echo "CẢNH BÁO: mtd_label trùng nhãn stock — sẽ bị chặn ghi";;
+	erase)
+		idx=$(mtd_index "$mtd_label")
+		[ -n "$idx" ] && ! is_stock_label "$mtd_label" && mtd -q erase "$mtd_label" && echo "đã xoá persist";;
+	*) echo "Dùng: $0 {save|restore|status|erase}" >&2; exit 2;;
+esac

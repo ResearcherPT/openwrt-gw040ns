@@ -1,0 +1,121 @@
+# Copyright (C) 2006 OpenWrt.org
+# GW040-NS Dual-Slot A/B per-slot UBIFS overlayfs mount + config migration
+
+missing_lines() {
+	local file1 file2 line
+	file1="$1"
+	file2="$2"
+	oIFS="$IFS"
+	IFS=":"
+	while read line; do
+		set -- $line
+		grep -q "^$1:" "$file2" || echo "$line"
+	done < "$file1"
+	IFS="$oIFS"
+}
+
+compose_rootfs_mount_options() {
+	local mount_options
+	local cmdlinevar
+	for cmdlinevar in $(cat /proc/cmdline); do
+		if [ "$cmdlinevar" != "${cmdlinevar#rootfs_mount_options\.}" ]; then
+			append mount_options "${cmdlinevar#rootfs_mount_options\.}"
+		fi
+	done
+	echo $mount_options
+}
+
+g040ns_detect_slot() {
+	local tok
+	for tok in $(cat /proc/cmdline 2>/dev/null); do
+		case "$tok" in
+			g040_slot=b|root=/dev/mtdblock5) echo "b"; return ;;
+			g040_slot=a|root=/dev/mtdblock3) echo "a"; return ;;
+		esac
+	done
+	echo "a"
+}
+
+g040ns_ensure_ubi_devs() {
+	local ubi_mtd c_maj c_min m_maj m_min d name
+	if [ -r /sys/class/misc/ubi_ctrl/dev ] && [ ! -c /dev/ubi_ctrl ]; then
+		IFS=: read -r c_maj c_min < /sys/class/misc/ubi_ctrl/dev
+		mknod /dev/ubi_ctrl c "$c_maj" "$c_min" 2>/dev/null
+	fi
+	ubi_mtd=$(sed -n 's/^mtd\([0-9]*\):.*"ubi"$/\1/p' /proc/mtd 2>/dev/null | head -n 1)
+	if [ -n "$ubi_mtd" ] && [ ! -d /sys/class/ubi/ubi0 ]; then
+		if [ -r "/sys/class/mtd/mtd${ubi_mtd}/dev" ] && [ ! -c "/dev/mtd${ubi_mtd}" ]; then
+			IFS=: read -r m_maj m_min < "/sys/class/mtd/mtd${ubi_mtd}/dev"
+			mknod "/dev/mtd${ubi_mtd}" c "$m_maj" "$m_min" 2>/dev/null
+		fi
+		/usr/sbin/ubiattach -m "$ubi_mtd" >/dev/null 2>&1 || true
+	fi
+	for d in /sys/class/ubi/ubi0 /sys/class/ubi/ubi0_*; do
+		[ -r "$d/dev" ] || continue
+		name="${d##*/}"
+		if [ ! -c "/dev/$name" ]; then
+			IFS=: read -r m_maj m_min < "$d/dev"
+			mknod "/dev/$name" c "$m_maj" "$m_min" 2>/dev/null
+		fi
+	done
+}
+
+g040ns_restore_archive() {
+	local archive="$1"
+	[ -f "$archive" ] || return 0
+	echo "- g040ns config restore ($archive) -"
+	cp /etc/passwd /etc/group /etc/shadow /tmp 2>/dev/null || true
+	( cd / && tar xzf "$archive" )
+	[ -f /tmp/passwd ] && missing_lines /tmp/passwd /etc/passwd >> /etc/passwd
+	[ -f /tmp/group ] && missing_lines /tmp/group /etc/group >> /etc/group
+	[ -f /tmp/shadow ] && missing_lines /tmp/shadow /etc/shadow >> /etc/shadow
+	rm -f /tmp/passwd /tmp/group /tmp/shadow "$archive"
+	sync
+}
+
+do_mount_root() {
+	local slot sdir mounted=0
+	slot="$(g040ns_detect_slot)"
+	echo "$slot" > /tmp/g040ns_active_slot
+
+	g040ns_ensure_ubi_devs
+	if /bin/mount -t ubifs -o noatime ubi0:rootfs_data /overlay >/dev/null 2>&1; then
+		sdir="/overlay/slot_${slot}"
+		if [ -f "$sdir/.reset_overlay" ]; then
+			echo "- g040ns factory reset on slot_${slot} -"
+			rm -rf "$sdir/upper" "$sdir/work" "$sdir/.reset_overlay"
+		fi
+		mkdir -p "$sdir/upper" "$sdir/work" /overlay/config-vault
+		chmod 0700 /overlay/config-vault 2>/dev/null || true
+		if fopivot "$sdir/upper" "$sdir/work" /rom 1; then
+			mounted=1
+		else
+			umount /overlay 2>/dev/null || true
+		fi
+	fi
+
+	if [ "$mounted" != "1" ]; then
+		echo "- g040ns fallback to tmpfs ramoverlay -"
+		ramoverlay
+	fi
+
+	boot_run_hook preinit_mount_root
+
+	if [ -f "/overlay/slot_${slot}/.pending_sysupgrade.tgz" ]; then
+		g040ns_restore_archive "/overlay/slot_${slot}/.pending_sysupgrade.tgz"
+	fi
+	if [ -f /sysupgrade.tgz ] || [ -f /tmp/sysupgrade.tar ]; then
+		echo "- config restore -"
+		cp /etc/passwd /etc/group /etc/shadow /tmp
+		cd /
+		[ -f /sysupgrade.tgz ] && tar xzf /sysupgrade.tgz
+		[ -f /tmp/sysupgrade.tar ] && tar xf /tmp/sysupgrade.tar
+		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd
+		missing_lines /tmp/group /etc/group >> /etc/group
+		missing_lines /tmp/shadow /etc/shadow >> /etc/shadow
+		rm -f /tmp/passwd /tmp/group /tmp/shadow /sysupgrade.tgz /tmp/sysupgrade.tar
+		sync
+	fi
+}
+
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main do_mount_root

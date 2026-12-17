@@ -1,0 +1,119 @@
+# g040ns-openwrt
+
+OpenWrt board support for the **VNPT iGate GW040-NS** GPON ONU
+(Airoha **EN7523**, 2x Cortex-A53, 512 MB RAM, 128 MiB SPI-NAND,
+MT7916 + MT7915 Wi-Fi 6, 4x GbE).
+
+This repository carries the board overlay, the edits to tracked OpenWrt
+files (as a patch series), the clean-room xPON packages, host-side helpers,
+and the documentation for building and flashing an image.  It does **not**
+carry the OpenWrt source tree, vendor firmware blobs, or per-device
+calibration.
+
+## Status
+
+| Area | State |
+|---|---|
+| Ethernet (4x GbE via MT7530) | works |
+| Wi-Fi (MT7916 + MT7915 HIF2) | works; 2.4/5 GHz AP, WPA2/WPA3 mixed |
+| Persistent install | works; Option B A/B slots, vendor U-Boot preserved |
+| LED contract | works; power / Internet / PON / LOS / LAN / WLAN mapped |
+| GPON driver, QDMA, OMCI | builds and probes; live fibre activation not yet proven |
+| Tor, AdGuard Home, statistics | optional packages, verified on the reference unit |
+
+This is a board port, not a finished vendor replacement.  Compile success
+and driver probe are not proof of optical or Internet service; the live
+PON activation remains gated on a fibre window and the LOS LED has not been
+exercised without fibre.
+
+The unit no longer exposes UART.  Work is done over SSH only.  The vendor
+U-Boot (`mtd0`), its `g040_dispatch` logic and the factory block
+(`reservearea`) are preserved; the stock firmware remains recoverable from
+a full NAND backup.
+
+## Repository layout
+
+```
+.
+├── docs/                         board notes and operational guides
+├── scripts/
+│   ├── pin.env                   pinned OpenWrt revision and slot budgets
+│   ├── feeds.conf                pinned feed revisions
+│   ├── apply-overlay.sh          apply patches + overlay to a source tree
+│   ├── build-firmware.sh         configure, build and print the artifacts
+│   ├── build-ab-images.py        repack build output into Option B A/B images
+│   └── packages.append           optional package selection reference
+├── openwrt/
+│   ├── patches/                  edits to tracked OpenWrt files (0001-0004)
+│   ├── overlay/                  new files copied into the source tree
+│   │   ├── target/linux/airoha/  board DTS, base-files, kernel patches
+│   │   └── package/              mt76 LED patches, xPON packages
+│   └── optional-configs/
+│       ├── config-nand-persist   NAND kernel-config reference
+│       ├── g040ns-initramfs.config
+│       └── ab-layout/            Option B dual-slot DTS and map
+└── tools/                        host-side build/flash/probe helpers
+```
+
+Private per-device blobs live in `.g040ns-private/` and are gitignored:
+
+| File | Purpose |
+|---|---|
+| `g040ns-en7571-bob.bin` | 225-byte EN7571 BOSA calibration |
+| `en7523-vnpt-g040-ns-mt7916-eeprom.bin` | 4 KiB MT7916 EEPROM |
+| `en7523_npu_data.bin`, `en7523_npu_rv32.bin` | EN7523 NPU firmware |
+
+They are required to compile this board but must never be published.  See
+[`docs/wifi.md`](docs/wifi.md) and [`docs/pon.md`](docs/pon.md).
+
+## Building
+
+```sh
+git clone https://sirherobrine23.com.br/airoha_en7523/openwrt.git openwrt
+git -C openwrt checkout "$(sed -n 's/^OPENWRT_COMMIT="\(.*\)"/\1/p' scripts/pin.env)"
+./scripts/apply-overlay.sh openwrt
+./scripts/build-firmware.sh openwrt
+```
+
+The device profile `vnpt_g040_ns` is selected automatically.  The build
+expects the four private blobs above to be present in `.g040ns-private/`.
+To produce the Option B dual-slot kernel, SquashFS rootfs, combined
+sysupgrade and 16 MiB installer images, run:
+
+```sh
+./scripts/build-ab-images.py openwrt
+```
+
+That step needs the per-device Option B DTS (with your unit's MACs and
+`airoha,bob-crc32c`) in the tree and the 225-byte BOB in
+`.g040ns-private/`.  See [`docs/building.md`](docs/building.md) for feeds,
+the NAND partition maps, and the Option B slot budgets (4.25 MiB kernel +
+8.25 MiB rootfs per slot, 84 MiB shared UBI).
+
+## Flashing
+
+Read [`docs/flashing.md`](docs/flashing.md) first.  In short:
+
+* Keep a full NAND backup; never write `mtd0`, `reservearea` or the BMT
+  pool.
+* Only write the **inactive** slot.
+* Flashing requires an explicit confirmation; a wrong offset overwrites
+  live data.
+* The installer FIT uses the 16 MiB legacy kernel partition; the installed
+  system uses the 4.25 MiB A/B slots.  Do not mix them.
+
+## Documentation
+
+* [`docs/README.md`](docs/README.md) — index
+* [`docs/hardware.md`](docs/hardware.md) — SoC, flash, radios, buttons
+* [`docs/booting.md`](docs/booting.md) — vendor U-Boot, bootselect, A/B flow
+* [`docs/building.md`](docs/building.md) — pin, feeds, overlay, budgets
+* [`docs/flashing.md`](docs/flashing.md) — slots, sysupgrade, firstboot, recovery
+* [`docs/leds.md`](docs/leds.md) — front-panel LED contract
+* [`docs/wifi.md`](docs/wifi.md) — MT7916/MT7915 patches and private blobs
+* [`docs/pon.md`](docs/pon.md) — xPON, QDMA, OMCI and optical safety
+* [`docs/services.md`](docs/services.md) — Tor guard, AdGuard Home, statistics
+
+## License
+
+GPL-2.0.  See [`LICENSE`](LICENSE).

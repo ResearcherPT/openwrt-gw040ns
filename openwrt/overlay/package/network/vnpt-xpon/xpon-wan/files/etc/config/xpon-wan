@@ -1,0 +1,92 @@
+# Dịch vụ mặc định bị tắt cho tới khi quản trị viên chọn policy cục bộ rõ
+# ràng. OMCI không thể tự bật dịch vụ hay thay credential PPP/firewall.
+config globals 'main'
+	option enabled '0'
+	option socket '/var/run/xpon-wan/control.sock'
+	option snapshot '/var/run/xpon-wan/desired.snapshot'
+
+# Ví dụ VEIP dùng DHCP/IPoE. `auto` chỉ bind service đầu tiên có đúng owner và
+# port; trong mỗi nhóm owner/port chỉ được bật tối đa một policy auto. Có thể
+# thay bằng ID tám chữ số hex trong status để dùng allow-list tuyệt đối.
+config service 'veip_ipoe'
+	option enabled '0'
+	option owner 'veip'
+	option service_id 'auto'
+	option mode 'ipoe'
+	option firewall_zone 'wan'
+	option metric '10'
+	option ipv6 '1'
+	# DHCPv6 được tạo thành interface riêng xw<service-id>6, không dựa vào
+	# option ipv6 không thuộc proto DHCPv4.
+	option reqaddress 'try'
+	option reqprefix 'auto'
+	option delegate '1'
+	option peerdns '1'
+	option defaultroute '1'
+	# Chỉ đặt clientid/vendorid/hostname/broadcast nếu hợp đồng line yêu cầu.
+	# option clientid ''
+	# option vendorid ''
+	# option hostname ''
+	# option broadcast '0'
+	# MAC WAN tùy chọn chỉ là policy local cho VEIP/IPoE; OMCI không đặt được.
+	# option macaddr '02:00:00:00:00:01'
+
+# Credential PPPoE chỉ thuộc cấu hình cục bộ. Không ghi chúng vào image mặc
+# định, thông điệp OMCI, trace hoặc source control.
+config service 'veip_pppoe'
+	option enabled '0'
+	option owner 'veip'
+	option service_id 'auto'
+	option mode 'pppoe'
+	option username ''
+	option password ''
+	# option ac ''
+	# option service ''
+	# Connect_Keep_Alive tương đương stock nhưng dùng supervisor chuẩn của
+	# netifd/ppp, không gọi tcapi.
+	option keepalive '5 5'
+	option persist '1'
+	option maxfail '0'
+	option holdoff '5'
+	option mtu '1492'
+	option firewall_zone 'wan'
+	option metric '10'
+	option ipv6 '1'
+	# Profile 040-NS quan sát dùng Prefix Delegation nhưng không bật DHCPv6
+	# IA_NA, nên mặc định local chỉ xin prefix trên PPP.
+	option reqaddress 'none'
+	option reqprefix 'auto'
+	option delegate '1'
+	option peerdns '1'
+	option defaultroute '1'
+
+# Static IPv4 và IPv6 tùy chọn. `ipaddr`/`netmask` là bắt buộc khi mode static;
+# `gateway`, `ip6addr`, `ip6gw` và tối đa bốn dòng `list dns` là tùy chọn.
+config service 'veip_static'
+	option enabled '0'
+	option owner 'veip'
+	option service_id 'auto'
+	option mode 'static'
+	option ipaddr '192.0.2.2'
+	option netmask '255.255.255.0'
+	option gateway '192.0.2.1'
+	option ip6addr '2001:db8::2/64'
+	option ip6gw '2001:db8::1'
+	list dns '1.1.1.1'
+	list dns '2606:4700:4700::1111'
+	option firewall_zone 'wan'
+	option metric '10'
+	option peerdns '0'
+	option defaultroute '1'
+
+# Rule PPTP là allow-list port rõ ràng. Bridge phải tồn tại và LAN đã phải là
+# thành viên của bridge đó; xpon-wan không tự chuyển cổng đồng khỏi bridge do
+# quản trị viên cấu hình.
+config service 'pptp_lan1'
+	option enabled '0'
+	option owner 'pptp'
+	option service_id 'auto'
+	option port '1'
+	option mode 'bridge'
+	option lan 'lan1'
+	option bridge 'br-xpon-lan1'

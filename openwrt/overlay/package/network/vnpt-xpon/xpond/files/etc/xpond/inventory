@@ -1,0 +1,19 @@
+# Fingerprint OMCI của GW040-NS. ROMFILE còn chứa template F600/RP0201, nhưng
+# libpon_svc stock ghi đè ba trường này từ /usr/etc/deviceParaStatic.conf trước
+# khi báo ONU-ready. Software Version stock dài 15 byte; trường G.988 chỉ chứa
+# 14 byte nên giá trị dưới là dạng wire đã cắt đúng độ dài.
+# Không dùng thông số GW040-H trong eeprom sample. File này không chứa secret;
+# giới hạn runtime cuối cùng vẫn phải qua CAPS v4 của kernel.
+version=GW040-NSv1
+software_version=GW040NS-SW-V1.
+equipment_id=GW040-NS
+omcc_version=0xa0
+vendor_product_code=340
+total_tconts=31
+total_priority_queues=248
+total_schedulers=31
+total_gem_ports=256
+ethernet_ports=4
+ethernet_expected_type=47
+ethernet_max_frame_size=1518
+# IP Host/TCP-UDP và multicast MEs không được quảng bá khi chưa có backend.

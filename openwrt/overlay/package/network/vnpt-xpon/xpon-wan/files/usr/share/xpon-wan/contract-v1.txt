@@ -1,0 +1,289 @@
+Giao kèo transaction cục bộ xpon-wan, ABI 1
+============================================
+
+Transport
+---------
+
+Dùng AF_UNIX SOCK_SEQPACKET tại /var/run/xpon-wan/control.sock. Socket có mode
+0600 và chỉ chấp nhận kết nối khi SO_PEERCRED trả về uid 0. Mỗi kết nối mang
+đúng một request và nhận đúng một reply. Request tối đa 8192 byte và snapshot
+tối đa 32 service.
+
+Transaction vẫn synchronous nhưng thời gian không nhân theo số service. Daemon
+sở hữu work budget cố định theo event: PREPARE 1250 ms, COMMIT/SUSPEND 3250 ms,
+RECOVER 4250 ms và FENCE 9000 ms; ABORT có 500 ms và không phụ thuộc netifd vì
+chỉ hủy reservation chưa publish. Mỗi lời gọi ubus/rtnetlink thường chừa đúng
+300 ms tương ứng timeout I/O 250 ms; riêng sau khi đã xác nhận ownership của
+một object cần remove, daemon phải còn đủ 1050 ms cho remove + poll biến mất.
+Nhờ đó status/read của graph nhiều service không bị trừ nhầm guard 550 ms của
+remove, nhưng daemon vẫn không bắt đầu mutation không còn đủ thời gian chứng
+minh. Hết budget trả ETIMEDOUT; state chưa chứng minh được đi degraded/FENCE.
+
+Producer dùng reply deadline lớn hơn nghiêm ngặt: PREPARE 2000 ms,
+COMMIT/SUSPEND 4000 ms, RECOVER 5000 ms, FENCE 10000 ms và ABORT 1500 ms.
+Connect, send và reply dùng ba phase clock riêng; một connect chậm không được
+ăn mất response margin sau khi daemon đã nhận request. Vì vậy client không
+được timeout trong khi daemon vẫn tuần tự mutate graph lớn, đồng thời luồng
+OMCI cũng không bị block vô hạn theo service_count.
+
+Ở đầu request, daemon refresh hai static object ID `network` và
+`network.interface` trước mọi mutation. Status/up/remove theo từng interface
+dùng generic dispatcher `network.interface` với timeout 250 ms, không lookup
+object động `network.interface.<name>` vốn không có timeout. libubus không cho
+truyền timeout vào hai lookup static, nên daemon kiểm tra deadline cả trước và
+sau lookup; phản hồi lookup đến trễ chỉ làm request lỗi budget, không được bắt
+đầu mutation netifd/rtnetlink sau đó.
+Event ubus chỉ là observability best-effort và được phát sau khi reply
+transaction đã được gửi rồi đóng socket. `ubus_send_event()` không có timeout,
+nên nó tuyệt đối không được nằm giữa durable COMMIT và reply cho producer.
+
+Daemon giữ advisory lock độc quyền tại `/var/run/xpon-wan/daemon.lock`; instance
+thứ hai phải dừng trước khi đụng socket, snapshot hoặc interface netifd.
+Shutdown chỉ FENCE khi instance đang giữ lock này; instance thua `LOCK_NB`
+thoát mà tuyệt đối không teardown resource hay unlink control socket của daemon
+đang chạy.
+
+Request canonical
+-----------------
+
+XPON-WAN/1 <event> <generation> <activation_epoch> <count>
+SERVICE <service-id-8-chữ-số-hex-thường> <VEIP|PPTP> <port>
+...
+END
+
+Các record phải được sắp tăng nghiêm ngặt theo service ID. VEIP dùng port 0;
+PPTP dùng port 1..4. Peer không được truyền tên handoff netdev: xpon-wan tự
+suy ra tên xps%08x. Nhờ đó producer bị lỗi hoặc bị chiếm quyền không thể yêu
+cầu thay đổi một local netdev tùy ý.
+Event hợp lệ là PREPARE, COMMIT, ABORT, FENCE, SUSPEND và RECOVER. ABORT,
+FENCE, SUSPEND có count 0; PREPARE/COMMIT/RECOVER mang canonical service
+snapshot. Mọi request từ socket phải có activation_epoch khác 0;
+shutdown nội bộ mới được dùng sentinel 0 vì nó lấy high-water từ active graph.
+
+Áp dụng hai pha
+---------------
+
+1. PREPARE kiểm tra toàn bộ snapshot với UCI policy cục bộ nhưng chưa thay đổi
+   netifd hoặc bridge. Auto selector được reserve theo toàn snapshot nhưng
+   chưa publish binding; validation hoặc transaction lỗi luôn hủy reservation.
+2. Producer commit cùng generation vào xPON kernel graph.
+3. COMMIT gửi lại snapshot giống hệt PREPARE. xpon-wan áp dụng các mục
+   thêm/xóa, xác minh từng mutation, chỉ lưu runtime desired snapshot sau khi
+thành công rồi mới trả OK.
+   Chỉ sau khi mọi service activate và verify thành công, auto binding mới được
+   publish; binding đã commit được giữ qua SUSPEND/RECOVER.
+4. Nếu kernel transaction lỗi, gửi ABORT có count 0 và đúng
+   generation/epoch. Nếu WAN COMMIT lỗi, producer phải rollback kernel graph;
+   xpon-wan đã khôi phục state cùng epoch trước đó hoặc fence state không thể
+   chứng minh.
+5. FENCE có count 0 và tháo mọi dynamic interface/bridge attachment. Bắt buộc
+   FENCE khi PON reset trước khi replay activation_epoch mới.
+
+Mất LOS/LOF hoặc QDMA reset tạm thời nhưng kernel vẫn giữ cùng activation
+epoch/generation dùng lifecycle riêng:
+
+1. SUSPEND phải chỉ đúng tuple active và có count 0. Adapter teardown rồi verify
+   mọi handoff, nhưng giữ nguyên desired snapshot không nhạy cảm.
+2. Trong state suspended, PREPARE/COMMIT bị từ chối. Sau khi producer đã xác
+   minh lại O5, kernel graph, generation và activation epoch, RECOVER phải gửi
+   đúng toàn bộ snapshot đã giữ.
+3. RECOVER chỉ trả OK sau khi dựng lại netifd/bridge, ownership và carrier đều
+   verify, đồng thời snapshot active đã fsync. Snapshot khác dù chỉ một service
+   bị từ chối; thay topology phải FENCE hoặc hoàn tất lifecycle mới hợp lệ.
+   Nếu reply RECOVER bị mất nhưng apply đã thành công, retry exact được nhận
+   như idempotent replay và phải verify lại toàn runtime trước khi trả OK.
+4. FENCE vẫn là terminal cho đổi epoch/identity, kernel graph fenced, outcome
+   transaction không xác định hoặc cleanup không chứng minh được. Không dùng
+   SUSPEND để che một mutation bất định.
+
+COMMIT không có PREPARE giống hệt sẽ bị từ chối, ngoại trừ retry exact của
+snapshot đang active sau khi reply trước bị mất; nhánh này chỉ verify toàn bộ
+runtime, không restage hoặc mutate. Generation không được giảm trong cùng
+activation epoch. Khi activation epoch đổi, mọi resource cũ bị fence trước khi
+áp dụng resource mới; service thuộc epoch cũ không bao giờ được replay làm
+rollback. Khi adapter đã degraded, COMMIT retry cũng bị từ chối và chỉ terminal
+FENCE được phép thu hồi ownership bất định.
+
+Khi adapter đang fenced, PREPARE có đúng generation/epoch bằng high-water mark
+cũng bị từ chối: generation đó đã bị chủ động làm inactive và packet trễ không
+được phép dựng lại graph. Producer phải dùng generation mới hơn trong cùng
+epoch, hoặc activation_epoch mới sau reset. Equal-generation chỉ hợp lệ như
+idempotent replay khi graph active vẫn tồn tại và toàn snapshot giống hệt.
+Ngay cả khi snapshot giống hệt, COMMIT lặp lại vẫn verify carrier, bridge/
+netifd ownership và trạng thái arm của mọi service. Sau LOS, desired snapshot
+cũ không đủ để ACK; producer phải SUSPEND trước teardown và chỉ RECOVER sau khi
+O5/graph đã được xác minh. Verify hoặc rollback không chắc chắn chuyển adapter
+sang degraded và yêu cầu terminal FENCE.
+Reconcile generation mới cũng verify lại toàn graph, kể cả handoff không đổi;
+không chỉ kiểm tra service vừa thêm/xóa.
+
+Khi daemon khởi động lại, adapter cleanup toàn bộ resource có ownership trước.
+Nếu cleanup được chứng minh, runtime snapshot COMMIT cũ được migrate thành
+RECOVER-only và snapshot RECOVER được giữ nguyên: adapter tuyệt đối không tự
+dựng bridge/netifd. Producer phải kiểm tra O5, kernel graph, đúng epoch/
+generation rồi gửi RECOVER exact. Nếu cleanup hoặc policy validation không
+chắc chắn, snapshot bị hạ thành FENCE terminal; adapter ở degraded nếu chính
+FENCE cũng không chứng minh được.
+
+Mọi interface động do adapter tạo đều có netifd tag `xpon-wan` và tag vai trò
+chính xác `xpon-wan:<service-id>:main:<proto>` hoặc
+`xpon-wan:<service-id>:v6:dhcpv6`. Tên trùng nhưng không phải interface dynamic
+mang đủ ownership tương ứng là resource khác hoặc state uncertain: PREPARE
+phải báo collision và rollback theo service không được xóa nó. Global FENCE
+chỉ sweep object dynamic có base tag `xpon-wan`. Cả interface IPv4/PPPoE chính
+lẫn DHCPv6 child đều tuân theo ownership này.
+Khi daemon khởi động, nó enumerate `network.interface dump` và tháo mọi object
+dynamic mang đúng tag trước khi nhận transaction mới. Việc này khép lỗ crash
+xảy ra sau netifd mutation nhưng trước khi desired snapshot được fsync; object
+không mang tag không bao giờ bị cleanup theo cơ chế này.
+Bridge handoff không có object netifd để tag, nên startup còn enumerate đúng
+namespace kernel `xps[0-9a-f]{8}`, detach bridge master và admin-down từng
+service netdev. Namespace này do producer contract độc quyền; tên gần giống
+hoặc interface khác không bị thay đổi. Việc mở lại chỉ xảy ra sau PREPARE và
+COMMIT mới đã khớp epoch/generation.
+
+Method netifd `remove` là bất đồng bộ. Adapter chỉ gửi remove một lần rồi poll
+tối đa 500 ms tới khi ubus object thực sự biến mất; mỗi lời gọi ubus/rtnetlink
+cục bộ có timeout 250 ms. Timeout là trạng thái uncertain và phải
+degraded/FENCE, không ACK teardown chỉ vì netifd đã arm timer. FENCE nhiều
+service dùng namespace sweep: kiểm tra ownership ngay trước mỗi remove, cho các
+remove trong cùng pass drain song song, rồi dump lại đến khi không còn object
+mang tag. Sau đó adapter detach/admin-down/reset MAC toàn bộ namespace
+`xpsXXXXXXXX`, đọc lại master/IFF_UP và dump netifd lần cuối. Cleanup này là
+authoritative, nên core không lặp thêm một vòng remove/status cho từng snapshot
+service. FENCE vẫn là lifecycle operation riêng với deadline hữu hạn, không
+được giữ luồng trả lời OMCI vô hạn theo service_count.
+Bridge handoff không bao giờ tạo dynamic netifd object; trong COMMIT/SUSPEND
+bình thường, backend vì vậy không query ba tên routed không thể tồn tại cho mỗi
+PPTP. Crash residue hoặc policy drift vẫn do namespace sweep authoritative lúc
+startup/FENCE thu hồi, nên tối ưu này không nới ownership.
+SUSPEND lặp lại cũng không ACK chỉ vì desired snapshot đã được giữ: adapter
+chạy lại teardown idempotent và verify toàn bộ service inactive. Điều này đóng
+race netifd tự tái tạo object sau reply SUSPEND đầu bị mất.
+
+Reply
+-----
+
+OK <event> <generation> <activation_epoch> <count>
+ERR <errno-dương> <lý-do-không-chứa-secret>
+
+Ranh giới policy cục bộ
+-----------------------
+
+Chỉ `config service` đã bật trong /etc/config/xpon-wan mới hợp lệ. `service_id`
+có thể là allow-list tám chữ số hex thường hoặc `auto`. Exact policy luôn được
+ưu tiên. Auto chỉ khớp đúng owner và PPTP port (VEIP luôn port 0), và cấu hình
+từ chối hơn một auto policy bật cho cùng owner/port. Auto bind đúng service đầu
+tiên; service thứ hai không được dùng cùng policy. Binding được giữ qua
+SUSPEND/RECOVER và nằm gián tiếp trong desired snapshot, chỉ terminal FENCE mới
+xóa. Đây không phải wildcard vô điều kiện và ambiguity luôn fail-closed.
+VEIP có thể dùng ipoe, static, pppoe hoặc bridge. PPTP chỉ dùng bridge và bắt
+buộc chỉ rõ port, LAN cùng bridge đã tồn tại. PPP username/password, địa chỉ
+static, DNS, LAN membership, IP mode và firewall policy tuyệt đối không lấy từ
+OMCI.
+
+Policy routed (IPoE/static/PPPoE) chỉ được commit khi service netdev không có
+bridge master; PREPARE, activate và verify đều fail-closed nếu thấy stale
+attachment. Adapter không tự detach trong activate để biến một ownership conflict
+thành routed traffic. Chỉ FENCE/startup cleanup mới tháo resource xPON đã được
+đóng theo contract.
+
+Bridge policy cũng kiểm tra master ngay trong PREPARE: master rỗng hoặc đúng
+bridge allow-list mới hợp lệ. Rollback một service chỉ detach khi master đúng
+bridge của policy; nếu thấy master khác thì báo uncertain và không admin-down
+resource đó. FENCE toàn cục chạy namespace cleanup trước, vì đó là operation
+duy nhất có quyền thu hồi mọi `xps[0-9a-f]{8}` sau LOS/reset.
+
+Với IPoE/static/PPPoE, `firewall_zone` là UCI policy cục bộ và mặc định là
+`wan`. Adapter còn chuyển các option local đã kiểm tra như metric, MTU,
+default-route, DNS, DHCP client/vendor ID và PPPoE AC/service. OLT/OMCI không
+thể đặt các trường này. Adapter truyền zone vào `network add_dynamic`; nếu bản
+netifd đích không phản hồi đúng top-level `zone` trong status, ownership check
+fail-closed và COMMIT không được ACK. Không silently chạy WAN ngoài firewall
+zone đã allow-list.
+
+VEIP/IPoE có thể đặt `macaddr` unicast trong UCI local nếu line cấp DHCP theo
+MAC stock. Giá trị này không nằm trong ABI producer và OLT/OMCI không thể đổi.
+Adapter đặt MAC khi service netdev còn đóng, đọc lại để verify trước khi giao
+cho netifd; SUSPEND/FENCE/deactivate luôn admin-down rồi trả MAC về MAC nền của
+`pon`. Startup cleanup cũng reset toàn namespace xps*. Thiếu `pon`, MAC sai hoặc
+không restore được đều fail-closed, không ACK transaction.
+
+IPoE và PPPoE IPv6 đều dùng interface DHCPv6 riêng `xw<service-id>6` bám vào
+`@xw<service-id>`. Adapter chủ động tạo child này để giữ chính xác firewall
+zone và prefix policy, không phụ thuộc helper PPP dò zone bằng tiện ích firewall
+đời cũ. `reqaddress` (IPoE hoặc PPPoE), `reqprefix`, `delegate`, DNS và firewall
+zone đều là policy cục bộ. Profile PPPoE mẫu dùng `reqaddress=none` và
+`reqprefix=auto` để chỉ xin prefix; profile khác có thể chọn IA_NA rõ ràng.
+Teardown luôn xóa child IPv6 trước interface cha để không giữ route/prefix của
+graph cũ.
+
+Cả parent và child được tạo với `auto=false`. Adapter gọi `up` cho child trước;
+trên netifd đích, child `@parent` chưa có resolved device vẫn trả thành công và
+chỉ đặt `autostart=true`. Adapter bắt buộc đọc lại status, kiểm tra dynamic,
+base/exact tag, proto, zone và `autostart`, rồi mới gọi `up` cho parent và kiểm
+tra tương tự. Vì vậy COMMIT không ACK một lệnh arm bị mất; child tự chạy khi
+parent phát IFEV_UP. Parent phải đạt `pending` hoặc `up` ngay sau khi arm;
+`autostart=true` đơn thuần không đủ để che lỗi device claim. Không bắt child
+phải có resolved `device`, `pending` hay `up` trong PREPARE vì netifd cố ý chờ
+parent UP trước khi khởi động alias.
+
+Ownership verification đọc `zone` ở top-level của reply
+`network.interface.<name> status`, đúng schema netifd được ghim trong tree;
+không đọc nhầm `data.zone`. Trường `device` của child vẫn có thể vắng trước khi
+parent UP, còn tag/proto/zone/autostart phải luôn khớp.
+
+PPPoE dùng keepalive/persist/maxfail/holdoff của netifd/pppd. Mặc định policy
+mẫu tương đương Connect_Keep_Alive (`keepalive 5 5`, `persist=1`,
+`maxfail=0`, `holdoff=5`) nhưng vẫn bị tắt cho tới khi có exact/auto policy và
+credential cục bộ. Các giá trị này không lấy từ romfile mẫu khác model hay OMCI.
+
+xpon-wan không đọc GPON SN, PLOAM password hay LOID; các identity đó thuộc
+provider quang root-only ở trước PLOAM/OMCI. Trong khối WAN này chỉ PPP
+username/password và DHCP identity được đọc từ UCI mode 0600. Blob ubus chứa
+PPP secret được xóa ngay sau invoke đồng bộ, vùng policy được wipe khi daemon
+thoát, snapshot/event/status không chứa secret và thông báo lỗi không echo giá
+trị UCI. MAC IPoE local không được coi là credential nhưng snapshot/status
+cũng không cần lưu hay công bố nó.
+
+Quan sát trạng thái
+-------------------
+
+`ubus call xpon.wan status` trả state, generation, activation epoch và quyền
+sở hữu service không nhạy cảm. PREPARE gần nhất còn được hiển thị riêng ở
+`proposed_services`, kể cả khi bị policy từ chối; nhờ đó quản trị viên có thể
+lấy exact service ID để thay auto nếu muốn allow-list tuyệt đối. Sau khi cập
+nhật UCI, OLT phải provision lại graph. Event gồm `xpon.wan.committed`,
+`xpon.wan.suspended`, `xpon.wan.recovered` và `xpon.wan.fenced`. Không log OMCI
+payload, subscriber identity hoặc PPP credential.
+
+Status runtime còn tách `applied`, `carrier`, `netifd_main_armed` và
+`netifd_ipv6_armed`. `runtime_valid` chỉ đúng khi topology/ownership đã áp dụng
+và service netdev có carrier. LOS làm `runtime_valid=false` ngay; producer gửi
+SUSPEND nếu kernel còn giữ cùng epoch/graph, hoặc FENCE nếu epoch/identity/
+graph đã mất hay outcome bất định.
+Dynamic interface dùng `carrier_loss_delay=0`, nên netifd có thể tự remove nó
+ngay khi link mất; teardown coi object đã vắng là thành công và vẫn detach/
+admin-down service netdev. Carrier phục hồi không tự replay graph; RECOVER exact
+phải đến từ producer sau khi nó xác minh lại kernel.
+
+Đối chiếu stock G-040NS/VNPT
+----------------------------
+
+MATCH: ROMFILE đúng G-040NS đã khóa cho thấy PPPoE dual-stack, MTU 1492 và
+Connect_Keep_Alive. Policy mẫu hiện truyền MTU 1492 và keepalive/persist/
+maxfail/holdoff `5 5/1/0/5` cho netifd/pppd; IPv6 dùng child DHCPv6 rõ ràng,
+mặc định PPP chỉ xin Prefix Delegation (`reqaddress=none`, `reqprefix=auto`).
+VEIP là routed CPU handoff; PPTP chỉ bridge tới LAN/bridge đã allow-list. IPoE,
+static, DNS, route, firewall zone và DHCP identity đều là policy local.
+
+DIFFERENCE CÓ CHỦ ĐÍCH: không gọi tcapi/binary stock, không quảng bá/dùng ME 250
+để OLT đặt PPP credential, không tạo TR-069/ACS VLAN 4000 và không hard-code
+VLAN Internet 11 quan sát trong ROMFILE. VLAN/QinQ network-side phải đến từ
+graph OMCI class 78/84/171 trên service netdev; xpon-wan chỉ chọn access
+protocol và policy IP cục bộ sau handoff đó.
+
+UNKNOWN CHO TỚI LINE TRACE: line VNPT thật dùng PPPoE hay IPoE, exact
+VID/QinQ/GEM/T-CONT, VEIP hay PPTP, có cần AC/service-name hoặc DHCP client/
+vendor ID không, và IPv6 cần IA_NA, PD hay cả hai. Các giá trị này không được
+suy ra từ một ROMFILE mẫu; UCI local và graph OMCI thực phải quyết định.

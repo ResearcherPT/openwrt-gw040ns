@@ -1,0 +1,20 @@
+# G040-NS: transparent Tor gateway for the LAN.
+#
+# Included through /etc/config/tor (tor.conf.tail_include).  Only LAN traffic
+# intercepted by g040ns-tor-guard is sent here; router-originated traffic is
+# not redirected.
+
+SocksPort 127.0.0.1:9050
+TransPort 192.168.1.1:9040
+DNSPort 127.0.0.1:5353
+
+# Cookie-authenticated local control port used by g040ns-tor-guard to check
+# Tor readiness (fail-open / fail-closed policy).
+ControlPort 127.0.0.1:9051
+CookieAuthentication 1
+
+# Virtual IPv4 range returned by Tor's DNSPort for .onion lookups.  The
+# nftables redirect sends connections to this range to TransPort.
+VirtualAddrNetworkIPv4 10.192.0.0/10
+AutomapHostsOnResolve 1
+AutomapHostsSuffixes .onion,.exit

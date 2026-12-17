@@ -1,0 +1,7 @@
+# EN7523 QDMA TX ring 6 does not transmit reliably. Local programs setting
+# skb priority 6 (dropbear uses SO_PRIORITY=TC_PRIO_INTERACTIVE=6 on its
+# listening socket, which also breaks wired SSH) are moved back to queue 0.
+chain g040ns_q6_fix {
+    type route hook output priority mangle; policy accept;
+    meta priority 0:6 meta priority set none
+}

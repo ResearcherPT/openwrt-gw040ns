@@ -1,0 +1,33 @@
+{
+	"luci-app-g040ns-tor": {
+		"description": "Grant access to GW040-NS transparent Tor settings",
+		"read": {
+			"ubus": {
+				"service": [
+					"list"
+				],
+				"network.interface": [
+					"dump"
+				],
+				"network.device": [
+					"status"
+				]
+			},
+			"uci": [
+				"tor",
+				"firewall",
+				"network"
+			],
+			"file": {
+				"/etc/g040ns-dns-servers": [
+					"read"
+				]
+			}
+		},
+		"write": {
+			"uci": [
+				"tor"
+			]
+		}
+	}
+}

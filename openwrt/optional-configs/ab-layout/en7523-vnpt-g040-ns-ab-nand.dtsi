@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * Option B dual-slot SPI-NAND layout for the VNPT GW040-NS.
+ *
+ * This is the layout the live router runs: two 4.25 MiB kernel slots and two
+ * 8.25 MiB SquashFS rootfs slots, a shared 84 MiB UBI volume for per-slot
+ * overlayfs plus the config vault, and the untouched 2.25 MiB factory block.
+ * Physical 0x07000000..0x08000000 remains reserved for the Airoha BMT pool.
+ *
+ * The installer/ramboot image keeps using en7523-vnpt-g040-ns-nand.dtsi
+ * (16 MiB kernel + 92 MiB UBI + xpon-cfg), because its FIT is larger than a
+ * single 4.25 MiB slot.  Do not flash a 13 MiB installer FIT into kernel_a.
+ */
+
+&spi0 {
+	status = "okay";
+
+	flash@0 {
+		reg = <0>;
+		compatible = "spi-nand";
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <2>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "bootloader";
+				reg = <0x00000000 0x00080000>;	/* 512 KiB, vendor U-Boot */
+				read-only;
+			};
+
+			partition@80000 {
+				label = "bootselect";
+				reg = <0x00080000 0x00040000>;	/* 256 KiB, "AAAA"/"BBBB" */
+			};
+
+			partition@c0000 {
+				label = "kernel_a";
+				reg = <0x000c0000 0x00440000>;	/* 4.25 MiB */
+			};
+
+			partition@500000 {
+				label = "rootfs_a";
+				reg = <0x00500000 0x00840000>;	/* 8.25 MiB */
+			};
+
+			partition@d40000 {
+				label = "kernel_b";
+				reg = <0x00d40000 0x00440000>;	/* 4.25 MiB */
+			};
+
+			partition@1180000 {
+				label = "rootfs_b";
+				reg = <0x01180000 0x00840000>;	/* 8.25 MiB */
+			};
+
+			partition@19c0000 {
+				label = "ubi";
+				reg = <0x019c0000 0x05400000>;	/* 84 MiB */
+			};
+
+			partition@6dc0000 {
+				label = "reservearea";
+				reg = <0x06dc0000 0x00240000>;	/* 2.25 MiB factory block */
+				read-only;
+			};
+		};
+	};
+};

@@ -1,0 +1,379 @@
+#!/bin/sh
+# GW040-NS Dual-Slot A/B Firmware & Rootfs Upgrader with Per-Slot Clean Overlay + Config Vault
+# Supports:
+#   g040ns-upgrade status
+#   g040ns-upgrade backup-config [dest.tgz]
+#   g040ns-upgrade check <sysupgrade.bin | rootfs.squashfs>
+#   g040ns-upgrade flash <sysupgrade.bin> [--no-config] [--keep-overlay] [--no-reboot]
+#   g040ns-upgrade flash-rootfs <rootfs.squashfs> [--no-config] [--keep-overlay] [--no-reboot]
+#   g040ns-upgrade flash-kernel <kernel.itb> [--no-reboot]
+#   g040ns-upgrade switch [--no-reboot]
+#   g040ns-upgrade rollback [--no-reboot]
+set -eu
+
+KERNEL_MAX=4456448    # 4.25 MiB
+ROOTFS_MAX=8650752    # 8.25 MiB
+VAULT_DIR="/overlay/config-vault"
+TMP_WORK="/tmp/g040ns_upg.$$"
+
+cleanup() {
+	rm -rf "$TMP_WORK" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+die() {
+	echo "g040ns-upgrade: ERROR: $*" >&2
+	exit 1
+}
+
+mtd_idx() {
+	sed -n 's/^mtd\([0-9]*\):.*"'"$1"'"$/\1/p' /proc/mtd 2>/dev/null | head -n 1
+}
+
+active_slot() {
+	local tok
+	for tok in $(cat /proc/cmdline 2>/dev/null); do
+		case "$tok" in
+			g040_slot=b|root=/dev/mtdblock5) echo "b"; return ;;
+			g040_slot=a|root=/dev/mtdblock3) echo "a"; return ;;
+		esac
+	done
+	echo "a"
+}
+
+other_slot() {
+	if [ "$(active_slot)" = "a" ]; then echo "b"; else echo "a"; fi
+}
+
+read_bootselect() {
+	local idx magic
+	idx="$(mtd_idx bootselect)"
+	[ -n "$idx" ] || { echo "unknown"; return; }
+	magic=$(u32be_hex "/dev/mtdblock${idx}" 0)
+	case "$magic" in
+		42424242) echo "b" ;;
+		41414141) echo "a" ;;
+		*) echo "a [default/0x${magic}]" ;;
+	esac
+}
+
+write_bootselect() {
+	local target="$1" idx exp got
+	idx="$(mtd_idx bootselect)"
+	[ -n "$idx" ] || die "MTD partition 'bootselect' not found in /proc/mtd"
+	mkdir -p "$TMP_WORK"
+	if [ "$target" = "b" ]; then
+		printf 'BBBBSLOT=b\n' > "$TMP_WORK/sel.bin"
+		exp="42424242"
+	else
+		printf 'AAAASLOT=a\n' > "$TMP_WORK/sel.bin"
+		exp="41414141"
+	fi
+	mtd write "$TMP_WORK/sel.bin" bootselect
+	got=$(u32be_hex "/dev/mtdblock${idx}" 0)
+	[ "$got" = "$exp" ] || die "bootselect readback mismatch [expected $exp, got $got]"
+	echo "[+] bootselect updated & verified -> Slot $(echo "$target" | tr a-z A-Z)"
+}
+
+u32be_hex() {
+	dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | hexdump -v -e '4/1 "%02x"'
+}
+
+u32be_dec() {
+	printf "%d" "0x$(u32be_hex "$1" "$2")"
+}
+
+u32le_dec() {
+	dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | hexdump -v -e '1/4 "%u"'
+}
+
+find_squashfs_offset() {
+	# Standard OpenWrt append-kernel | pad-to 128k | append-rootfs places hsqs at 128 KiB boundary after FIT
+	local img="$1" fit_sz off max_off magic
+	fit_sz="$(u32be_dec "$img" 4)"
+	off=$(( ((fit_sz + 131071) / 131072) * 131072 ))
+	max_off="$(wc -c < "$img")"
+	while [ "$off" -lt "$max_off" ]; do
+		magic="$(u32be_hex "$img" "$off")"
+		if [ "$magic" = "68737173" ]; then
+			echo "$off"
+			return 0
+		fi
+		off=$(( off + 65536 ))
+	done
+	return 1
+}
+
+squashfs_padded_len() {
+	# SquashFS superblock bytes_used is uint64 LE at offset +40 (0x28)
+	local img="$1" sq_off="$2" lo bytes
+	lo=$(u32le_dec "$img" $((sq_off + 40)))
+	bytes=$(( ((lo + 4095) / 4096) * 4096 ))
+	echo "$bytes"
+}
+
+verify_fit_has_ab_partitions() {
+	local fit_file="$1"
+	if ! strings "$fit_file" | grep -q "^kernel_a$" || ! strings "$fit_file" | grep -q "^rootfs_b$"; then
+		die "Kernel FIT DTB does not contain GW040-NS A/B partitions (kernel_a/rootfs_b)! Run prepare_ab_upgrade.py on the image first."
+	fi
+}
+
+write_and_verify_mtd() {
+	local src="$1" label="$2" idx sz exp_sha got_sha
+	idx="$(mtd_idx "$label")"
+	[ -n "$idx" ] || die "Partition '$label' not found in /proc/mtd"
+	sz="$(wc -c < "$src")"
+	exp_sha="$(sha256sum "$src" | awk '{print $1}')"
+	echo "[*] Writing $sz bytes to $label (/dev/mtd${idx})..."
+	mtd write "$src" "$label"
+	got_sha="$(head -c "$sz" "/dev/mtd${idx}" | sha256sum | awk '{print $1}')"
+	[ "$got_sha" = "$exp_sha" ] || die "NAND readback SHA-256 mismatch on $label! expected=$exp_sha got=$got_sha"
+	echo "[+] Verified $label (/dev/mtd${idx}) sha256=$got_sha"
+}
+
+do_backup_config() {
+	local out="${1:-}"
+	mkdir -p "$TMP_WORK" "$VAULT_DIR"
+	chmod 0700 "$VAULT_DIR" 2>/dev/null || true
+	local target="${out:-$VAULT_DIR/latest-config.tgz}"
+	/sbin/sysupgrade -b "$target"
+	chmod 0600 "$target" 2>/dev/null || true
+	if [ -n "$out" ] && [ "$out" != "$VAULT_DIR/latest-config.tgz" ]; then
+		cp -f "$target" "$VAULT_DIR/latest-config.tgz"
+		chmod 0600 "$VAULT_DIR/latest-config.tgz" 2>/dev/null || true
+	fi
+	sync
+	echo "[+] Saved user configuration bundle ($(wc -c < "$target") bytes) -> $target"
+}
+
+prepare_target_overlay() {
+	local dst_slot="$1" keep_cfg="$2" keep_ovl="$3"
+	grep -q ' /overlay ubifs ' /proc/mounts 2>/dev/null || die "/overlay UBIFS is not mounted"
+	local sdir="/overlay/slot_${dst_slot}"
+	mkdir -p "$sdir" "$VAULT_DIR"
+	if [ "$keep_cfg" = "1" ]; then
+		do_backup_config "$VAULT_DIR/latest-config.tgz"
+	fi
+	if [ "$keep_ovl" = "0" ]; then
+		echo "[*] Resetting /overlay/slot_${dst_slot} upper/work for clean rootfs compatibility..."
+		rm -rf "$sdir/upper" "$sdir/work" "$sdir/.reset_overlay" "$sdir/.pending_sysupgrade.tgz"
+		mkdir -p "$sdir/upper" "$sdir/work"
+	fi
+	if [ "$keep_cfg" = "1" ] && [ -f "$VAULT_DIR/latest-config.tgz" ]; then
+		cp -f "$VAULT_DIR/latest-config.tgz" "$sdir/.pending_sysupgrade.tgz"
+		chmod 0600 "$sdir/.pending_sysupgrade.tgz"
+		echo "[+] Staged user config migration -> $sdir/.pending_sysupgrade.tgz"
+	fi
+	sync
+}
+
+check_slot_bootable() {
+	local s="$1" k_idx r_idx k_magic r_magic
+	k_idx="$(mtd_idx "kernel_${s}")"
+	r_idx="$(mtd_idx "rootfs_${s}")"
+	[ -n "$k_idx" ] && [ -n "$r_idx" ] || die "Missing kernel_${s}/rootfs_${s} in /proc/mtd"
+	k_magic="$(u32be_hex "/dev/mtdblock${k_idx}" 0)"
+	r_magic="$(u32be_hex "/dev/mtdblock${r_idx}" 0)"
+	[ "$k_magic" = "d00dfeed" ] || die "Slot $s kernel_${s} has invalid FIT magic (0x$k_magic)"
+	[ "$r_magic" = "68737173" ] || die "Slot $s rootfs_${s} has invalid SquashFS magic (0x$r_magic)"
+}
+
+cmd_status() {
+	local act sel s k_idx r_idx k_sz r_sz
+	act="$(active_slot)"
+	sel="$(read_bootselect)"
+	echo "=== GW040-NS Dual-Slot A/B Status ==="
+	echo "Active Running Slot : $(echo "$act" | tr a-z A-Z) (cmdline: $(cat /proc/cmdline))"
+	echo "Next-Boot Selector  : $(echo "$sel" | tr a-z A-Z)"
+	for s in a b; do
+		k_idx="$(mtd_idx "kernel_${s}")"
+		r_idx="$(mtd_idx "rootfs_${s}")"
+		if [ -n "$k_idx" ] && [ -n "$r_idx" ]; then
+			k_magic="$(u32be_hex "/dev/mtdblock${k_idx}" 0)"
+			r_magic="$(u32be_hex "/dev/mtdblock${r_idx}" 0)"
+			if [ "$k_magic" = "d00dfeed" ]; then k_sz="$(u32be_dec "/dev/mtdblock${k_idx}" 4) B (FIT OK)"; else k_sz="empty/invalid (0x$k_magic)"; fi
+			if [ "$r_magic" = "68737173" ]; then r_sz="$(squashfs_padded_len "/dev/mtdblock${r_idx}" 0) B (SquashFS OK)"; else r_sz="empty/invalid (0x$r_magic)"; fi
+			echo "Slot $(echo "$s" | tr a-z A-Z)              : kernel_${s} (mtd${k_idx}) = $k_sz | rootfs_${s} (mtd${r_idx}) = $r_sz"
+		fi
+	done
+	echo "--- Storage & Config Vault ---"
+	df -h / /overlay /rom 2>/dev/null || true
+	ls -lh "$VAULT_DIR/latest-config.tgz" /overlay/slot_a /overlay/slot_b 2>/dev/null || true
+}
+
+cmd_check() {
+	local img="$1" magic fit_sz sq_off sq_len
+	[ -f "$img" ] || die "File not found: $img"
+	magic="$(u32be_hex "$img" 0)"
+	if [ "$magic" = "d00dfeed" ]; then
+		fit_sz="$(u32be_dec "$img" 4)"
+		[ "$fit_sz" -le "$KERNEL_MAX" ] || die "Kernel FIT ($fit_sz B) exceeds 4.25 MiB slot ($KERNEL_MAX B)"
+		sq_off="$(find_squashfs_offset "$img")" || die "No SquashFS rootfs found after FIT in $img (use flash-kernel for kernel-only FIT)"
+		sq_len="$(squashfs_padded_len "$img" "$sq_off")"
+		[ "$sq_len" -le "$ROOTFS_MAX" ] || die "SquashFS ($sq_len B) exceeds 8.25 MiB slot ($ROOTFS_MAX B)"
+		mkdir -p "$TMP_WORK"
+		dd if="$img" of="$TMP_WORK/chk_k.itb" bs=65536 count=$(( (fit_sz + 65535) / 65536 )) 2>/dev/null
+		verify_fit_has_ab_partitions "$TMP_WORK/chk_k.itb"
+		echo "[OK] Valid GW040-NS A/B sysupgrade image: kernel FIT=$fit_sz B, SquashFS=$sq_len B (at 0x$(printf '%x' "$sq_off"))"
+	elif [ "$magic" = "68737173" ]; then
+		sq_len="$(wc -c < "$img")"
+		[ "$sq_len" -le "$ROOTFS_MAX" ] || die "SquashFS ($sq_len B) exceeds 8.25 MiB slot ($ROOTFS_MAX B)"
+		echo "[OK] Valid standalone SquashFS rootfs image ($sq_len B)"
+	else
+		die "Unrecognized image magic 0x$magic in $img"
+	fi
+}
+
+cmd_flash() {
+	local img="$1"; shift
+	local keep_cfg=1 keep_ovl=0 do_reboot=1
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--no-config|-n) keep_cfg=0 ;;
+			--keep-overlay) keep_ovl=1 ;;
+			--no-reboot) do_reboot=0 ;;
+			*) die "Unknown flag: $1" ;;
+		esac
+		shift
+	done
+	cmd_check "$img"
+	local dst fit_sz sq_off sq_len
+	dst="$(other_slot)"
+	fit_sz="$(u32be_dec "$img" 4)"
+	sq_off="$(find_squashfs_offset "$img")"
+	sq_len="$(squashfs_padded_len "$img" "$sq_off")"
+	mkdir -p "$TMP_WORK"
+	echo "=== Upgrading Inactive Slot $(echo "$dst" | tr a-z A-Z) (Active Slot $(active_slot | tr a-z A-Z) stays untouched) ==="
+	head -c "$fit_sz" "$img" > "$TMP_WORK/kernel.itb"
+	tail -c +$((sq_off + 1)) "$img" | head -c "$sq_len" > "$TMP_WORK/rootfs.sqsh"
+	write_and_verify_mtd "$TMP_WORK/kernel.itb" "kernel_${dst}"
+	write_and_verify_mtd "$TMP_WORK/rootfs.sqsh" "rootfs_${dst}"
+	prepare_target_overlay "$dst" "$keep_cfg" "$keep_ovl"
+	write_bootselect "$dst"
+	if [ "$do_reboot" = "1" ]; then
+		echo "[+] Upgrade complete! Rebooting into Slot $(echo "$dst" | tr a-z A-Z)..."
+		sync
+		reboot
+	fi
+}
+
+cmd_flash_rootfs() {
+	local img="$1"; shift
+	local keep_cfg=1 keep_ovl=0 do_reboot=1
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--no-config|-n) keep_cfg=0 ;;
+			--keep-overlay) keep_ovl=1 ;;
+			--no-reboot) do_reboot=0 ;;
+			*) die "Unknown flag: $1" ;;
+		esac
+		shift
+	done
+	local magic act dst act_k_idx fit_sz
+	[ -f "$img" ] || die "File not found: $img"
+	magic="$(u32be_hex "$img" 0)"
+	[ "$magic" = "68737173" ] || die "Expected SquashFS magic (0x68737173), got 0x$magic"
+	[ "$(wc -c < "$img")" -le "$ROOTFS_MAX" ] || die "SquashFS exceeds 8.25 MiB"
+	act="$(active_slot)"
+	dst="$(other_slot)"
+	act_k_idx="$(mtd_idx "kernel_${act}")"
+	fit_sz="$(u32be_dec "/dev/mtdblock${act_k_idx}" 4)"
+	mkdir -p "$TMP_WORK"
+	echo "=== Rootfs-Only Upgrade on Inactive Slot $(echo "$dst" | tr a-z A-Z) (cloning verified kernel_${act} + new SquashFS) ==="
+	head -c "$fit_sz" "/dev/mtd${act_k_idx}" > "$TMP_WORK/cloned_kernel.itb"
+	write_and_verify_mtd "$TMP_WORK/cloned_kernel.itb" "kernel_${dst}"
+	write_and_verify_mtd "$img" "rootfs_${dst}"
+	prepare_target_overlay "$dst" "$keep_cfg" "$keep_ovl"
+	write_bootselect "$dst"
+	if [ "$do_reboot" = "1" ]; then
+		echo "[+] Rootfs-only upgrade complete! Rebooting into Slot $(echo "$dst" | tr a-z A-Z)..."
+		sync
+		reboot
+	fi
+}
+
+cmd_flash_kernel() {
+	local img="$1"; shift
+	local do_reboot=1
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--no-reboot) do_reboot=0 ;;
+			*) die "Unknown flag: $1" ;;
+		esac
+		shift
+	done
+	[ -f "$img" ] || die "File not found: $img"
+	[ "$(u32be_hex "$img" 0)" = "d00dfeed" ] || die "Not a FIT image"
+	local fit_sz act dst act_r_idx r_len
+	fit_sz="$(u32be_dec "$img" 4)"
+	[ "$fit_sz" -le "$KERNEL_MAX" ] || die "Kernel FIT exceeds 4.25 MiB"
+	verify_fit_has_ab_partitions "$img"
+	act="$(active_slot)"
+	dst="$(other_slot)"
+	act_r_idx="$(mtd_idx "rootfs_${act}")"
+	r_len="$(squashfs_padded_len "/dev/mtdblock${act_r_idx}" 0)"
+	mkdir -p "$TMP_WORK"
+	head -c "$r_len" "/dev/mtd${act_r_idx}" > "$TMP_WORK/cloned_rootfs.sqsh"
+	write_and_verify_mtd "$img" "kernel_${dst}"
+	write_and_verify_mtd "$TMP_WORK/cloned_rootfs.sqsh" "rootfs_${dst}"
+	prepare_target_overlay "$dst" 1 1
+	write_bootselect "$dst"
+	if [ "$do_reboot" = "1" ]; then
+		sync; reboot
+	fi
+}
+
+cmd_switch() {
+	local do_reboot=1
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--no-reboot) do_reboot=0 ;;
+			*) die "Unknown flag: $1" ;;
+		esac
+		shift
+	done
+	local dst
+	dst="$(other_slot)"
+	check_slot_bootable "$dst"
+	write_bootselect "$dst"
+	if [ "$do_reboot" = "1" ]; then
+		echo "[+] Switching to Slot $(echo "$dst" | tr a-z A-Z) and rebooting..."
+		sync
+		reboot
+	fi
+}
+
+cmd_sysupgrade_hook() {
+	local img="$1" keep_cfg=1
+	[ "${SAVE_CONFIG:-1}" = "0" ] && keep_cfg=0
+	if [ "$keep_cfg" = "1" ]; then
+		# Note: OpenWrt sysupgrade stage1 already saved /tmp/sysupgrade.tgz if SAVE_CONFIG=1
+		mkdir -p "$VAULT_DIR"
+		if [ -f /tmp/sysupgrade.tgz ]; then
+			cp -f /tmp/sysupgrade.tgz "$VAULT_DIR/latest-config.tgz"
+		else
+			/sbin/sysupgrade -b "$VAULT_DIR/latest-config.tgz"
+		fi
+		cmd_flash "$img" --no-reboot
+	else
+		cmd_flash "$img" --no-config --no-reboot
+	fi
+	sync
+	reboot -f
+}
+
+case "${1:-status}" in
+	status) shift || true; cmd_status ;;
+	backup-config) shift; do_backup_config "${1:-}" ;;
+	check) shift; cmd_check "$1" ;;
+	flash) shift; cmd_flash "$@" ;;
+	flash-rootfs) shift; cmd_flash_rootfs "$@" ;;
+	flash-kernel) shift; cmd_flash_kernel "$@" ;;
+	switch|rollback) shift; cmd_switch "$@" ;;
+	sysupgrade-hook) shift; cmd_sysupgrade_hook "$1" ;;
+	*)
+		echo "Usage: $0 {status|backup-config|check|flash|flash-rootfs|flash-kernel|switch|rollback} ..." >&2
+		exit 2
+		;;
+esac

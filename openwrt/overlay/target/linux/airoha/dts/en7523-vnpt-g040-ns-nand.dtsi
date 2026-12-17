@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * Installer / single-slot 112 MiB SPI-NAND map for the VNPT GW040-NS
+ * (physical 0x07000000..0x08000000 remains untouched for the Airoha BMT pool).
+ *
+ * Used by the RAM-boot / installer image.  The installed Option B system uses
+ * openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab-nand.dtsi.
+ */
+
+&spi0 {
+	status = "okay";
+
+	flash@0 {
+		reg = <0>;
+		compatible = "spi-nand";
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <2>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "bootloader";
+				reg = <0x00000000 0x00080000>;	/* 512 KiB */
+				read-only;
+			};
+
+			partition@80000 {
+				label = "romfile";
+				reg = <0x00080000 0x00040000>;	/* 256 KiB */
+				read-only;
+			};
+
+			partition@c0000 {
+				label = "kernel";
+				reg = <0x000c0000 0x01000000>;	/* 16 MiB OpenWrt FIT */
+			};
+
+			partition@10c0000 {
+				label = "ubi";
+				reg = <0x010c0000 0x05c00000>;	/* 92 MiB UBI (ubi0:rootfs_data) */
+			};
+
+			partition@6cc0000 {
+				label = "xpon-cfg";
+				reg = <0x06cc0000 0x00100000>;	/* 1 MiB xpon-config-store */
+			};
+
+			partition@6dc0000 {
+				label = "reservearea";
+				reg = <0x06dc0000 0x00240000>;	/* 2.25 MiB factory calibration */
+				read-only;
+			};
+		};
+	};
+};

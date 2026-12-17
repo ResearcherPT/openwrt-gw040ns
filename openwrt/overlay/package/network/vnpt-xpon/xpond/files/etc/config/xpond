@@ -1,0 +1,13 @@
+# Không lưu GPON SN, PLOAM password hay CTC LOID ở UCI. Tạo file identity
+# bằng xpon-provision; file bắt buộc là regular file 0600, owner root:root.
+config xpond 'main'
+	option enabled '0'
+	# Cần bật đồng thời enabled=1 và optical_enable=1 để cho phép START.
+	# Giữ mặc định OFF tới khi thử RAM-boot trên đúng line quang hoàn tất.
+	option optical_enable '0'
+	option interface 'omci'
+	# Cả OMCI lẫn data netdev phải do datapath QDMA xPON tạo trước START.
+	# Supervisor còn yêu cầu xpon-wan đang nghe trên socket root-only.
+	# xpond chờ O5/OMCC, xử lý LOS và đồng bộ lại handoff cùng generation
+	# khi socket xpon-wan được tạo lại.
+	option data_interface 'pon'

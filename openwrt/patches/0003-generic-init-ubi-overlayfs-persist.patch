@@ -1,0 +1,64 @@
+diff --git a/target/linux/generic/other-files/init b/target/linux/generic/other-files/init
+index 521655b..22bc055 100755
+--- a/target/linux/generic/other-files/init
++++ b/target/linux/generic/other-files/init
+@@ -1,14 +1,52 @@
+ #!/bin/sh
+-# Copyright (C) 2006 OpenWrt.org
++# OpenWrt GW040-NS persistent UBIFS overlayfs init with automatic tmpfs fallback
++export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+ export INITRAMFS=1
+ 
+-# switch to tmpfs to allow run daemons in jail on initramfs boot
+ DIRS=$(echo *)
+-NEW_ROOT=/new_root
++mkdir -p /rom_mnt /overlay_mnt /new_root
++mount -t tmpfs tmpfs /rom_mnt
++cp -pr $DIRS /rom_mnt
+ 
+-mkdir -p $NEW_ROOT
+-mount -t tmpfs tmpfs $NEW_ROOT
++mount -t proc proc /proc
++mount -t sysfs sysfs /sys
+ 
+-cp -pr $DIRS $NEW_ROOT
++MOUNTED_OVL=0
++UBI_MTD=$(sed -n 's/^mtd\([0-9]*\):.*"ubi"$/\1/p' /proc/mtd | head -n 1)
++if [ -n "$UBI_MTD" ] && [ -r /sys/class/misc/ubi_ctrl/dev ] && [ -r "/sys/class/mtd/mtd${UBI_MTD}/dev" ]; then
++	IFS=: read -r c_maj c_min < /sys/class/misc/ubi_ctrl/dev
++	[ -c /dev/ubi_ctrl ] || mknod /dev/ubi_ctrl c "$c_maj" "$c_min"
++	IFS=: read -r m_maj m_min < "/sys/class/mtd/mtd${UBI_MTD}/dev"
++	[ -c "/dev/mtd${UBI_MTD}" ] || mknod "/dev/mtd${UBI_MTD}" c "$m_maj" "$m_min"
+ 
+-exec switch_root $NEW_ROOT /sbin/init
++	if /usr/sbin/ubiattach -m "$UBI_MTD" >/dev/null 2>&1 || [ -d /sys/class/ubi/ubi0 ]; then
++		if mount -t ubifs -o noatime ubi0:rootfs_data /overlay_mnt >/dev/null 2>&1; then
++			if [ -f /overlay_mnt/.reset_overlay ]; then
++				rm -rf /overlay_mnt/upper /overlay_mnt/work /overlay_mnt/.reset_overlay
++			fi
++			mkdir -p /overlay_mnt/upper /overlay_mnt/work
++			mount -o remount,ro /rom_mnt
++			if mount -t overlay "overlayfs:/overlay" -o noatime,lowerdir=/rom_mnt,upperdir=/overlay_mnt/upper,workdir=/overlay_mnt/work /new_root >/dev/null 2>&1; then
++				mkdir -p /new_root/rom /new_root/overlay
++				mount -o move /rom_mnt /new_root/rom
++				mount -o move /overlay_mnt /new_root/overlay
++				MOUNTED_OVL=1
++			else
++				mount -o remount,rw /rom_mnt
++				umount /overlay_mnt 2>/dev/null
++			fi
++		fi
++	fi
++fi
++
++rm -f /dev/ubi_ctrl "/dev/mtd${UBI_MTD}" 2>/dev/null
++umount /sys 2>/dev/null
++umount /proc 2>/dev/null
++
++if [ "$MOUNTED_OVL" = "1" ]; then
++	rmdir /rom_mnt /overlay_mnt 2>/dev/null
++	exec switch_root /new_root /sbin/init
++else
++	rmdir /overlay_mnt /new_root 2>/dev/null
++	exec switch_root /rom_mnt /sbin/init
++fi

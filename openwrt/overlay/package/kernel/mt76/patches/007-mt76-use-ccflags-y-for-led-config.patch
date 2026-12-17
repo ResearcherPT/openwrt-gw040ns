@@ -1,0 +1,39 @@
+From: GW040-NS local build fix
+Subject: [PATCH] mt76: use ccflags-y for CONFIG_MT76_LEDS
+
+Modern kbuild ignores EXTRA_CFLAGS, so the per-driver Makefiles were
+compiled without CONFIG_MT76_LEDS even though the mt76 core Makefile
+defined it.  As a result mt7915e registered no LED callbacks and mt76
+never created the per-band LED class devices (mt76-phy0/mt76-phy1).
+
+Use ccflags-y like the top-level Makefile.  This is also what current
+upstream mt76 does.
+---
+--- a/mt7603/Makefile
++++ b/mt7603/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: BSD-3-Clause-Clear
+-EXTRA_CFLAGS += -Werror -DCONFIG_MT76_LEDS
++ccflags-y += -Werror -DCONFIG_MT76_LEDS
+ obj-m += mt7603e.o
+ 
+--- a/mt7615/Makefile
++++ b/mt7615/Makefile
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: BSD-3-Clause-Clear
+ 
+-EXTRA_CFLAGS += -DCONFIG_MT76_LEDS
++ccflags-y += -DCONFIG_MT76_LEDS
+ obj-$(CONFIG_MT7615_COMMON) += mt7615-common.o
+ obj-$(CONFIG_MT7615E) += mt7615e.o
+ obj-$(CONFIG_MT7663_USB_SDIO_COMMON) += mt7663-usb-sdio-common.o
+--- a/mt7915/Makefile
++++ b/mt7915/Makefile
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: BSD-3-Clause-Clear
+ 
+-EXTRA_CFLAGS += -DCONFIG_MT76_LEDS
++ccflags-y += -DCONFIG_MT76_LEDS
+ obj-$(CONFIG_MT7915E) += mt7915e.o
+ 
+ mt7915e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \

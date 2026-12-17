@@ -1,0 +1,388 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# G040-NS transparent Tor policy.
+#
+# Policy (UCI tor.conf.enabled, default 1; tor.conf.fail_closed, default 0):
+#   - enabled=0: Tor routing is off.  No DNS/TCP redirects and no IPv6 guard;
+#     LAN traffic uses the direct WAN exactly like a stock router.  The Tor
+#     daemon itself keeps running so re-enabling is immediate.
+#   - Sources (which ingress traffic enters Tor) are selectable with
+#     tor.conf.source_zones (firewall zone names, expanded to their network
+#     devices) and tor.conf.source_ifaces (explicit device names).  The union
+#     is used; if both are empty the default LAN device (br-lan) is used.
+#   - LAN TCP (except local destinations and DNS) is DNATed to Tor TransPort
+#     once Tor has a usable circuit.
+#   - LAN DNS is redirected to the router's port-53 DNS listener (AGH when
+#     installed, otherwise dnsmasq).  The guard switches dnsmasq's upstream
+#     list file (and AGH's upstream file when present) between Tor DNSPort
+#     (when Tor is ready) and WAN DNS (fail-open while Tor is down).
+#   - Non-DNS UDP and QUIC are left direct in normal operation.
+#   - IPv6 forwarding from LAN is dropped because the transparent Tor path is
+#     IPv4-only.
+#   - fail_closed=0: if Tor is unavailable, LAN traffic goes direct (except
+#     the always-on DNS redirect and IPv6 leak guard).
+#   - fail_closed=1: while Tor is unavailable, forwarded LAN traffic and
+#     router-originated external DNS are blocked so there is no direct leak.
+
+TABLE="inet g040ns_tor"
+NFT_TMP="/tmp/g040ns-tor-guard.nft"
+PIDFILE="/var/run/g040ns-tor-guard.pid"
+DNS_SERVERS_FILE="/etc/g040ns-dns-servers"
+DNS_TOR="server=127.0.0.1#5353"
+DNS_WAN="server=1.1.1.1
+server=8.8.8.8"
+DNS_AGH="server=127.0.0.1#53"
+AGH_UPSTREAM_FILE="/etc/adguardhome/upstreams.txt"
+
+. /lib/functions.sh
+
+log() {
+	logger -t g040ns-tor-guard "$*"
+}
+
+dnsmasq_pid() {
+	ps w | awk '/\/usr\/sbin\/dnsmasq -C/ && !/awk/ {print $1; exit}'
+}
+
+reload_dnsmasq() {
+	local pid
+	pid=$(dnsmasq_pid)
+	[ -n "$pid" ] && kill -HUP "$pid" 2>/dev/null
+}
+
+set_dns_servers() {
+	local want="$1" current
+
+	current=$(cat "$DNS_SERVERS_FILE" 2>/dev/null)
+	[ "$current" = "$want" ] && return 0
+
+	printf '%s\n' "$want" > "$DNS_SERVERS_FILE" || return 1
+	reload_dnsmasq
+}
+
+# AdGuard Home is optional.  When it is installed, it listens on port 53 and
+# dnsmasq moves to loopback:5354 to serve local DHCP/.lan answers; the guard
+# points dnsmasq's upstream at AGH on loopback:53.  The guard keeps AGH's
+# upstream file in sync: Tor DNS when Tor routing is active, WAN DNS when
+# routing is disabled or Tor is not ready (fail-open), plus local .lan
+# lookups via dnsmasq on loopback:5354.  Without AGH, fall back to Tor DNSPort
+# or WAN directly.
+tor_dns_upstream() {
+	if pidof AdGuardHome >/dev/null 2>&1; then
+		printf '%s' "$DNS_AGH"
+	else
+		printf '%s' "$DNS_TOR"
+	fi
+}
+
+set_agh_upstreams() {
+	local use_tor="$1" want current agh_dir
+
+	if [ "$use_tor" = "1" ]; then
+		want='127.0.0.1:5353
+[/onion/]127.0.0.1:5353
+[/lan/]127.0.0.1:5354'
+	else
+		want='1.1.1.1
+8.8.8.8
+[/lan/]127.0.0.1:5354'
+	fi
+
+	# The package does not ship upstreams.txt (it is created here on first
+	# run and restored from config backups), so only require the config
+	# directory to exist.
+	agh_dir="${AGH_UPSTREAM_FILE%/*}"
+	[ -d "$agh_dir" ] || return 0
+
+	current=$(cat "$AGH_UPSTREAM_FILE" 2>/dev/null)
+	[ "$current" = "$want" ] && return 0
+
+	printf '%s\n' "$want" > "$AGH_UPSTREAM_FILE" || return 1
+	chown adguardhome:adguardhome "$AGH_UPSTREAM_FILE" 2>/dev/null || true
+	chmod 0644 "$AGH_UPSTREAM_FILE" 2>/dev/null || true
+
+	# AdGuard Home reads upstream_dns_file at startup and does not watch it.
+	# Restart only when the upstream list actually changes (for example when
+	# Tor routing is toggled) so AGH follows the guard's DNS policy.
+	if pidof AdGuardHome >/dev/null 2>&1 && [ -x /etc/init.d/adguardhome ]; then
+		/etc/init.d/adguardhome restart >/dev/null 2>&1 || true
+	fi
+}
+
+# dnsmasq's domain-specific /onion/ route must only exist when Tor routing is
+# active; otherwise .onion DNS would still be answered by Tor DNSPort while
+# TCP connections go direct.  Reconfigure dnsmasq only on state changes.
+set_onion_route() {
+	local use_tor="$1" servers present=0
+
+	servers=$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)
+	case " $servers " in
+		*" /onion/127.0.0.1#5353 "*) present=1 ;;
+	esac
+
+	if [ "$use_tor" = "1" ] && [ "$present" -eq 0 ]; then
+		uci -q delete dhcp.@dnsmasq[0].server
+		uci add_list dhcp.@dnsmasq[0].server='/onion/127.0.0.1#5353'
+		uci commit dhcp
+		/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+	elif [ "$use_tor" = "0" ] && [ "$present" -eq 1 ]; then
+		uci -q delete dhcp.@dnsmasq[0].server
+		uci commit dhcp
+		/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+	fi
+}
+
+tor_ready() {
+	[ -r /var/lib/tor/control_auth_cookie ] || return 1
+
+	local cookie resp
+	cookie=$(hexdump -v -e '/1 "%02x"' /var/lib/tor/control_auth_cookie 2>/dev/null)
+	[ -n "$cookie" ] || return 1
+
+	resp=$(printf 'AUTHENTICATE %s\r\nGETINFO status/circuit-established\r\nQUIT\r\n' \
+		"$cookie" | timeout 3 nc 127.0.0.1 9051 2>/dev/null)
+
+	case "$resp" in
+		*"250-status/circuit-established=1"*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+routing_enabled() {
+	config_load tor
+	config_get_bool enabled conf enabled 1
+	[ "$enabled" = "1" ]
+}
+
+add_unique() {
+	local list="$1" item="$2"
+	case " $list " in
+		*" $item "*) printf '%s' "$list" ;;
+		*) printf '%s%s' "${list:+$list }" "$item" ;;
+	esac
+}
+
+# Resolve configured source zones/interfaces to ingress device names.
+# Echoes a space-separated, de-duplicated device list on stdout.
+resolve_sources() {
+	local zones ifaces src="" zone networks net dev
+
+	config_load tor
+	config_get zones conf source_networks ""
+	[ -n "$zones" ] || config_get zones conf source_zones ""
+	config_get ifaces conf source_ifaces ""
+
+	if [ -n "$zones" ]; then
+		config_load network
+		for zone in $zones; do
+			netdev=$(uci -q get "network.$zone.device" 2>/dev/null)
+			[ -n "$netdev" ] || netdev=$(ubus call network.interface dump 2>/dev/null | \
+				jsonfilter -e "@.interface[@.interface=\"$zone\"].device" 2>/dev/null | head -n 1)
+			[ -n "$netdev" ] || netdev="$zone"
+			src=$(add_unique "$src" "$netdev")
+		done
+	fi
+
+	for dev in $ifaces; do
+		# Accept either a literal device name or a UCI network name.
+		netdev=$(uci -q get "network.$dev.device" 2>/dev/null)
+		[ -n "$netdev" ] || netdev="$dev"
+		src=$(add_unique "$src" "$netdev")
+	done
+
+	# Back-compat/default: no selector configured -> whole LAN bridge.
+	[ -n "$src" ] || src="br-lan"
+	printf '%s' "$src"
+}
+
+fail_closed_enabled() {
+	config_load tor
+	config_get_bool fail_closed conf fail_closed 0
+	[ "$fail_closed" = "1" ]
+}
+
+create_table() {
+	nft -f - <<'EOF'
+table inet g040ns_tor {
+	set local_v4 {
+		type ipv4_addr
+		flags interval
+		elements = {
+			0.0.0.0/8,
+			127.0.0.0/8,
+			169.254.0.0/16,
+			192.168.0.0/16,
+			224.0.0.0/3
+		}
+	}
+
+	chain prerouting {
+		type nat hook prerouting priority dstnat - 10; policy accept;
+	}
+
+	set tor_src {
+		type ifname
+	}
+
+	chain forward {
+		type filter hook forward priority filter - 5; policy accept;
+	}
+
+	chain output {
+		type filter hook output priority filter + 10; policy accept;
+	}
+}
+EOF
+}
+
+apply_state() {
+	local ready="$1"
+	local fail_closed="$2"
+	local enabled="$3"
+	local srcs="$4"
+	local src_elems="" d
+
+	if ! nft list table inet g040ns_tor >/dev/null 2>&1; then
+		create_table || return 1
+	elif ! nft list set inet g040ns_tor tor_src >/dev/null 2>&1; then
+		# Table from an older guard version without tor_src: recreate it.
+		nft delete table inet g040ns_tor 2>/dev/null || true
+		create_table || return 1
+	fi
+
+	for d in $srcs; do
+		src_elems="${src_elems:+$src_elems, }\"$d\""
+	done
+
+	{
+		echo "flush chain inet g040ns_tor prerouting"
+		echo "flush chain inet g040ns_tor forward"
+		echo "flush chain inet g040ns_tor output"
+		echo "flush set inet g040ns_tor tor_src"
+		[ -n "$src_elems" ] && echo "add element inet g040ns_tor tor_src { $src_elems }"
+
+		if [ "$enabled" = "1" ] && [ -n "$srcs" ]; then
+			# Send hard-coded external DNS from selected sources to
+			# dnsmasq (local-range destinations and the router itself
+			# stay direct).
+			echo 'add rule inet g040ns_tor prerouting iifname @tor_src meta nfproto ipv4 ip daddr != @local_v4 meta l4proto { tcp, udp } th dport 53 dnat ip to 192.168.1.1:53'
+		fi
+
+		if [ "$enabled" = "1" ] && [ -n "$srcs" ] && [ "$ready" = "1" ]; then
+			# Transparent Tor for all other TCP from selected sources.
+			echo 'add rule inet g040ns_tor prerouting iifname @tor_src meta nfproto ipv4 meta l4proto tcp ip daddr != @local_v4 dnat ip to 192.168.1.1:9040'
+		fi
+
+		if [ "$enabled" = "1" ] && [ -n "$srcs" ]; then
+			# The transparent path carries IPv4 only; never let source
+			# IPv6 bypass it if an IPv6 WAN appears later.
+			echo 'add rule inet g040ns_tor forward iifname @tor_src meta nfproto ipv6 drop'
+		fi
+
+		if [ "$enabled" = "1" ] && [ -n "$srcs" ] && [ "$fail_closed" = "1" ] && [ "$ready" != "1" ]; then
+			# Fail closed while Tor is not ready: block all routed
+			# traffic from selected sources (including UDP) until a
+			# circuit exists.
+			echo 'add rule inet g040ns_tor forward iifname @tor_src drop'
+		fi
+
+		if [ "$enabled" = "1" ] && [ "$fail_closed" = "1" ]; then
+			# Prevent dnsmasq's fallback servers from leaking direct
+			# DNS while fail-closed is selected, even during the short
+			# window after Tor disappears.
+			echo 'add rule inet g040ns_tor output meta nfproto ipv4 udp dport 53 ip daddr != 127.0.0.1 drop'
+			echo 'add rule inet g040ns_tor output meta nfproto ipv4 tcp dport 53 ip daddr != 127.0.0.1 drop'
+		fi
+	} > "$NFT_TMP" || return 1
+
+	nft -f "$NFT_TMP"
+	local rc=$?
+	rm -f "$NFT_TMP"
+	return $rc
+}
+
+cleanup() {
+	rm -f "$NFT_TMP"
+	nft delete table inet g040ns_tor 2>/dev/null || true
+	set_dns_servers "$DNS_WAN" || true
+}
+
+run_daemon() {
+	local last=""
+	local ready failures fail_limit fail_closed enabled srcs state dns_want dns_tor use_tor
+
+	ready=0
+	failures=0
+	echo $$ > "$PIDFILE"
+	trap 'cleanup; rm -f "$PIDFILE"; exit 0' TERM INT
+
+	while :; do
+		enabled=1
+		routing_enabled || enabled=0
+
+		fail_closed=0
+		fail_closed_enabled && fail_closed=1
+
+		srcs=$(resolve_sources)
+
+		if tor_ready; then
+			ready=1
+			failures=0
+		else
+			failures=$((failures + 1))
+			# Fail-closed reacts to the first miss; fail-open needs two
+			# consecutive misses so a transient control hiccup does not
+			# drop the transparent redirect and leak traffic direct.
+			fail_limit=2
+			[ "$fail_closed" = "1" ] && fail_limit=1
+			if [ "$failures" -ge "$fail_limit" ]; then
+				ready=0
+			fi
+		fi
+
+		# Routing disabled: never redirect into Tor regardless of readiness.
+		[ "$enabled" = "1" ] || ready=0
+
+		use_tor=0
+		if [ "$enabled" = "1" ] && [ -n "$srcs" ] && { [ "$ready" = "1" ] || [ "$fail_closed" = "1" ]; }; then
+			use_tor=1
+		fi
+		set_agh_upstreams "$use_tor" || log "failed to update $AGH_UPSTREAM_FILE"
+		set_onion_route "$use_tor"
+
+		if pidof AdGuardHome >/dev/null 2>&1; then
+			dns_want="$DNS_AGH"
+		elif [ "$use_tor" = "1" ]; then
+			dns_tor=$(tor_dns_upstream)
+			dns_want="$dns_tor"
+		else
+			dns_want="$DNS_WAN"
+		fi
+		set_dns_servers "$dns_want" || log "failed to update $DNS_SERVERS_FILE"
+
+		state="$enabled$ready$fail_closed:$srcs"
+		if [ "$state" != "$last" ] || ! nft list table inet g040ns_tor >/dev/null 2>&1; then
+			if apply_state "$ready" "$fail_closed" "$enabled" "$srcs"; then
+				last="$state"
+				log "policy applied: enabled=$enabled tor_ready=$ready fail_closed=$fail_closed sources=$srcs"
+			else
+				log "failed to apply policy: enabled=$enabled tor_ready=$ready fail_closed=$fail_closed sources=$srcs"
+			fi
+		fi
+
+		# Background sleep + wait lets TERM interrupt the poll immediately
+		# instead of waiting for a foreground sleep to finish.
+		sleep 5 &
+		wait $!
+	done
+}
+
+case "$1" in
+	daemon) run_daemon ;;
+	cleanup) cleanup ;;
+	*)
+		echo "Usage: $0 {daemon|cleanup}" >&2
+		exit 1
+		;;
+esac

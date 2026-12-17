@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/dts-v1/;
+
+/*
+ * Option B dual-slot variant of the GW040-NS board DTS.
+ *
+ * Use this file for the installed system: it includes
+ * en7523-vnpt-g040-ns-ab-nand.dtsi (4.25 MiB kernel + 8.25 MiB rootfs per
+ * slot, 84 MiB shared UBI) instead of the 16 MiB installer map.  The plain
+ * en7523-vnpt-g040-ns.dts stays the installer / RAM-boot DTS.
+ */
+
+/memreserve/ 0x80000000 0x00200000;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include "en7523.dtsi"
+
+/ {
+	model = "VNPT GW040-NS";
+	compatible = "vnpt,g040-ns", "airoha,en7523";
+
+	aliases {
+		serial0 = &uart1;
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-upgrade = &led_power;
+		led-running = &led_power;
+	};
+
+	chosen {
+		bootargs = "console=ttyS0,115200 earlycon";
+		stdout-path = "serial0:115200n8";
+	};
+
+	/* Confirmed from the running stock firmware, not the 1 GiB vendor FDT. */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x20000000>;
+	};
+
+	/*
+	 * Exact running-stock /proc/tc3162/led_def and /proc/cmdline identify:
+	 * reset GPIO0, WPS GPIO11 and Wi-Fi radio GPIO26.  GPIO16 is deliberately
+	 * absent here: the xPON node owns it as the optical TX-disable safety gate.
+	 */
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&pinctrl 0 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		wps {
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&pinctrl 11 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		wifi {
+			label = "wifi";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&pinctrl 26 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		/* power_gpio=1B1B; stock LED 40/41 use GPIO27. */
+		led_power: power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&pinctrl 27 GPIO_ACTIVE_LOW>;
+		};
+
+		led_internet: internet {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WAN_ONLINE;
+			gpios = <&pinctrl 1 GPIO_ACTIVE_LOW>;
+		};
+
+		xpon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			function-enumerator = <1>;
+			gpios = <&pinctrl 10 GPIO_ACTIVE_LOW>;
+		};
+
+		los {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_STATUS;
+			function-enumerator = <2>;
+			/* Exact stock LED 66/67 use GPIO6, active-low. */
+			gpios = <&pinctrl 6 GPIO_ACTIVE_LOW>;
+		};
+	};
+};
+
+/*
+ * PCIe domain 1 contains MT7916 (14c3:7906); domain 0 contains its HIF2
+ * endpoint (14c3:790a).  mt7915e discovers the HIF2 endpoint itself.
+ */
+&pcie0 {
+	status = "okay";
+};
+
+&pcie1 {
+	status = "okay";
+
+	pcie@1,0 {
+		reg = <0x00000800 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+
+		mt7915@0,0 {
+			reg = <0x0000 0 0 0 0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* Generated per unit by g040ns_stage_openwrt_assets.py. */
+			mediatek,eeprom-data = /incbin/("en7523-vnpt-g040-ns-mt7916-eeprom.bin");
+			airoha,npu = <&npu>;
+			airoha,eth = <&eth>;
+
+			/*
+			 * The front-panel 2.4/5 GHz LEDs are wired active-low to
+			 * the MT7916 LED outputs (GPIO14/15 via MT_LED_GPIO_MUX1).
+			 * Without this, mt76 drives them with inverted polarity:
+			 * "solid on" renders dark and activity blinks look like
+			 * idle flicker.
+			 */
+			led {
+				led-active-low;
+			};
+		};
+	};
+};
+
+&npu {
+	status = "okay";
+};
+
+/*
+ * Keep the bootloader-programmed 950 MHz CPU rate on GW040-NS.  The current
+ * EN7523 fallback changes the cluster PLL directly when ATF does not implement
+ * the frequency SMC, but that path only masks local IRQs while both CPUs share
+ * the same clock mux/PLL.  A field log captured an idle/SVC exception with the
+ * banked SVC stack pointer corrupted after this fallback was enabled.  Until a
+ * stop-machine or firmware-mediated transition has hardware proof, dynamic
+ * scaling is not a safe optimization for this board.  NPU/PPE remain enabled;
+ * this only removes runtime CPU PLL transitions.
+ */
+&cpufreq {
+	status = "disabled";
+};
+
+/*
+ * NOTE: do NOT apply the SoC "pon" pinmux function here.  On EN7523 the "pon"
+ * group is pins {28,29,30,31,32,33} and pin 28 == "gpio16" == GPIO line 16
+ * (gpio-ranges <&pinctrl 0 12 28>).  GW040-NS drives pin 28 as the active-high
+ * laser TX-disable GPIO (tx-disable-gpios below), so muxing pin 28 to "pon"
+ * double-claims it and fails xpon probe ("cannot claim pin-28 … missing
+ * TX-disable GPIO", -EINVAL).  Stock does not use a DT "pon" pinmux at all — the
+ * vendor phy.ko manages the BOSA GPIO directly — so this group is unnecessary.
+ * The gpio subsystem muxes pin 28 to GPIO when the driver requests tx-disable.
+ */
+
+/*
+ * xPON control plane uses the actual EN7571 I2C client.  The PHY aperture is
+ * enlarged to cover all registers reached by the independently reconstructed
+ * EN7523 GPON sequence (up to 0x1faf4810).  GDM2 is the private backend of
+ * the raw xPON QDMA endpoint; userspace must never configure it as a WAN
+ * netdev directly.
+ */
+&i2c0 {
+	status = "okay";
+};
+
+/*
+ * The downstream dtsi names this address after EN7570, but GW040-NS carries
+ * EN7571.  Keep the source label only for the phandle; replace the compatible
+ * so no EN7570-specific LDDLA/SFP shim can bind and race the clean driver for
+ * calibration or optical safety registers.
+ */
+&en7570 {
+	compatible = "vnpt,g040-ns-en7571";
+	status = "okay";
+};
+
+&pon0 {
+	status = "disabled";
+};
+
+&pon_pcs {
+	/*
+	 * The generic EN7523 PON-PCS code also supports using this SerDes as an
+	 * active-Ethernet WAN and therefore normally leaves WAN_CONF[7:0] in
+	 * HSGMII mode. GW040-NS connects it to the on-chip GPON MAC instead.
+	 * Keep the proven 2500Base-X GDM2 link but select GPON mode after the
+	 * PCS-owned XPON-PHY reset pulse, matching stock Mode_Config_7523().
+	 */
+	airoha,gpon-mode;
+};
+
+&xpon {
+	reg = <0x1fb60000 0x10000>,
+	      <0x1faf0000 0x5000>;
+	reg-names = "mac", "phy";
+	interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "mac", "phy", "dying-gasp";
+	airoha,scu = <&scuclk>;
+	laser-phy = <&en7570>;
+	/* Running-stock board override maps LED action 42 to this active-high gate. */
+	tx-disable-gpios = <&pinctrl 16 GPIO_ACTIVE_HIGH>;
+	/* CRC32C of YOUR unit's 225-byte EN7571 BOB; set this before xPON can probe. */
+	airoha,bob-crc32c = <0x00000000>;
+	/*
+	 * Do NOT claim EN7523_XPON_MAC_RST / EN7523_XPON_PHY_RST on this
+	 * pon-mac node.  The base pon_pcs (pcs@1fa08000,
+	 * "airoha,en7523-pcs-pon") already owns those two reset lines
+	 * exclusively for the 2500base-x serdes that carries PON traffic up
+	 * to gdm2.  A second exclusive claim makes
+	 * __reset_control_get_internal() WARN (drivers/reset/core.c) and
+	 * return -EBUSY, which fails xpon_probe() ("probe ... failed with
+	 * error -16") and leaves the omci/pon netdevs uncreated — the exact
+	 * failure seen on-target.  The driver requests these as *optional*
+	 * exclusive resets, so with none present it simply skips the reset
+	 * pulse (pon_pcs sequences the serdes reset).  Optical TX is gated by
+	 * BEN + the active-high TX-disable GPIO + EN7571 DCL, not by
+	 * these reset lines, so dropping them here is safe.
+	 */
+	status = "okay";
+};
+
+&eth {
+	status = "okay";
+};
+
+&gdm1 {
+	status = "okay";
+	/*
+	 * Per-unit LAN MAC.  The value below is a locally administered
+	 * placeholder: replace it with this unit's GDM1 address before building.
+	 */
+	local-mac-address = [02 00 00 00 00 01];
+};
+
+&gdm2 {
+	status = "okay";
+	phy-mode = "2500base-x";
+
+	/*
+	 * Per-unit WAN MAC (hidden GDM2 backend).  Replace the placeholder with
+	 * this unit's GDM2 address; pon/omci inherit the same address.
+	 */
+	local-mac-address = [02 00 00 00 00 02];
+
+	/*
+	 * The gdm2<->PON-MAC link is an INTERNAL SoC 2500base-x serdes, so it is
+	 * a FIXED, always-up link rather than an in-band-status port.  The real
+	 * optical link state (O1..O5 / LOS) is tracked separately by the xPON
+	 * driver, not by this MAC's carrier.  A fixed-link makes phylink_start()
+	 * run en7523_pcs_config() synchronously: it releases the serdes + MAC
+	 * clock-domain reset and programs the 2500base-x rate before the raw
+	 * QDMA1 datapath is enabled.  Previously we used managed="in-band-status"
+	 * AND never started phylink on this backend, so the serdes stayed in
+	 * reset and enabling QDMA1/GDM2 forwarding hard-reset the SoC.
+	 *
+	 * Must be the LAST entry in this node: DTC requires every property to
+	 * precede any subnode, and this is the only subnode.
+	 */
+	fixed-link {
+		speed = <2500>;
+		full-duplex;
+	};
+};
+
+&switch {
+	status = "okay";
+};
+
+&gsw_port1 {
+	label = "lan1";
+	status = "okay";
+};
+
+&gsw_port2 {
+	label = "lan2";
+	status = "okay";
+};
+
+&gsw_port3 {
+	label = "lan3";
+	status = "okay";
+};
+
+&gsw_port4 {
+	label = "lan4";
+	status = "okay";
+};
+
+&gsw_port6 {
+	status = "okay";
+};
+
+&gsw_phy1 {
+	status = "okay";
+};
+
+&gsw_phy2 {
+	status = "okay";
+};
+
+&gsw_phy3 {
+	status = "okay";
+};
+
+&gsw_phy4 {
+	status = "okay";
+};
+
+&gsw_phy1_led0 {
+	status = "okay";
+	color = <LED_COLOR_ID_GREEN>;
+};
+
+&gsw_phy2_led0 {
+	status = "okay";
+	color = <LED_COLOR_ID_GREEN>;
+};
+
+&gsw_phy3_led0 {
+	status = "okay";
+	color = <LED_COLOR_ID_GREEN>;
+};
+
+&gsw_phy4_led0 {
+	status = "okay";
+	color = <LED_COLOR_ID_GREEN>;
+};
+
+&usb0 {
+	status = "okay";
+};
+
+/* FXS remains disabled.  PON data and OMCI stay opt-in until their end-to-end
+ * QDMA/GEM path has passed the documented RAM-boot verification. */
+
+/* Complete NAND partition map (all stock read-only + one writable xpon-cfg in
+ * the free gap).  Rootfs stays in RAM; this only adds flash visibility and a
+ * safe persistence region.  Must be last: it appends to &spi0. */
+#include "en7523-vnpt-g040-ns-ab-nand.dtsi"

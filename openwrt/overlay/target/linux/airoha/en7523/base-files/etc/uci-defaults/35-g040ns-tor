@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# GW040-NS: configure whole-LAN transparent Tor (TCP + DNS).
+# Non-DNS UDP stays direct; fail-open is the default (tor.conf.fail_closed=0).
+
+. /lib/functions.sh
+
+[ "$(board_name)" = "vnpt,g040-ns" ] || exit 0
+
+# Tor may be installed later with apk; make sure its config section exists
+# even when the tor package is not part of the base image.
+[ -f /etc/config/tor ] || : > /etc/config/tor
+uci -q get tor.conf >/dev/null 2>&1 || uci set tor.conf='tor'
+
+# Include the board-local Tor transparent gateway config.
+uci -q del_list tor.conf.tail_include='/etc/tor/torrc.g040ns'
+uci add_list tor.conf.tail_include='/etc/tor/torrc.g040ns'
+
+# 1 = Tor routing enabled (default), 0 = LAN goes direct (Tor mostly idle).
+case "$(uci -q get tor.conf.enabled)" in
+	0|1) ;;
+	*) uci set tor.conf.enabled='1' ;;
+esac
+
+# Sources for Tor routing: default to the LAN interface when nothing is
+# configured.  Older source_zones values are migrated to source_networks.
+if uci -q get tor.conf.source_zones >/dev/null 2>&1 && ! uci -q get tor.conf.source_networks >/dev/null 2>&1; then
+	for z in $(uci -q get tor.conf.source_zones); do
+		uci add_list tor.conf.source_networks="$z"
+	done
+	uci -q delete tor.conf.source_zones
+fi
+if ! uci -q get tor.conf.source_networks >/dev/null 2>&1 && ! uci -q get tor.conf.source_ifaces >/dev/null 2>&1; then
+	uci add_list tor.conf.source_networks='lan'
+fi
+
+# 0 = fail open (default), 1 = fail closed.
+case "$(uci -q get tor.conf.fail_closed)" in
+	0|1) ;;
+	*) uci set tor.conf.fail_closed='0' ;;
+esac
+uci commit tor
+
+# dnsmasq: the guard owns /etc/g040ns-dns-servers and switches it between
+# Tor DNSPort and WAN DNS, sending SIGHUP to dnsmasq on changes.  Keep only
+# the domain-specific /onion/ route here: it can never fall back to WAN DNS.
+# Filter AAAA so clients stay on the IPv4 transparent Tor path (and onion
+# virtual addresses are IPv4-only).
+uci -q delete dhcp.@dnsmasq[0].server
+uci add_list dhcp.@dnsmasq[0].server='/onion/127.0.0.1#5353'
+uci set dhcp.@dnsmasq[0].serversfile='/etc/g040ns-dns-servers'
+uci set dhcp.@dnsmasq[0].noresolv='1'
+uci set dhcp.@dnsmasq[0].strictorder='1'
+uci set dhcp.@dnsmasq[0].rebind_protection='1'
+uci -q delete dhcp.@dnsmasq[0].rebind_domain
+uci add_list dhcp.@dnsmasq[0].rebind_domain='onion'
+uci set dhcp.@dnsmasq[0].filter_aaaa='1'
+uci commit dhcp
+
+# Ensure the managed upstream file exists before dnsmasq starts.
+[ -f /etc/g040ns-dns-servers ] || printf 'server=1.1.1.1\nserver=8.8.8.8\n' > /etc/g040ns-dns-servers
+
+# dnsmasq loads rfc6761.conf near the end of its generated config, where
+# server=/onion/ would override the per-domain Tor server above.  Remove only
+# that reservation so .onion queries reach DNSPort.
+RFC6761=/usr/share/dnsmasq/rfc6761.conf
+if [ -f "$RFC6761" ] && grep -q '^server=/onion/$' "$RFC6761"; then
+	sed -i '\|^server=/onion/$|d' "$RFC6761"
+fi
+
+# The guard polls Tor's control port to track readiness; Tor logs every such
+# connection at notice level and would flood the in-RAM syslog ring.  Keep
+# Tor's own warnings/errors but drop per-connection notices.
+TORRC=/etc/tor/torrc
+if [ -f "$TORRC" ] && grep -q '^Log notice syslog$' "$TORRC"; then
+	sed -i 's/^Log notice syslog$/Log warn syslog/' "$TORRC"
+fi
+
+/etc/init.d/g040ns-tor-guard enable 2>/dev/null || true
+exit 0

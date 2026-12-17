@@ -1,0 +1,26 @@
+From: GW040-NS local build fix
+Subject: [PATCH] mt76: mt7915: keep LED GPIO mux applied while running
+
+The MT7916 firmware clears MT_LED_GPIO_MUX1 again when the first BSS is
+configured, which happens after mt7915_start() has already restored the
+mux.  The result is that the front-panel 2.4/5 GHz LEDs go dark a moment
+after the AP comes up, even though the LED class devices and triggers are
+present.
+
+Re-apply the LED GPIO mux from the periodic mac work so that any
+firmware-side reset is repaired within one watchdog tick (HZ / 10).
+mt7915_init_led_mux() is a tiny idempotent read-modify-write and still
+returns early when CONFIG_MT76_LEDS is disabled.
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1996,6 +1996,9 @@ void mt7915_mac_work(struct work_struct *work)
+ 
+ 	mutex_lock(&mphy->dev->mutex);
+ 
++	/* firmware may reset the LED GPIO mux during interface setup */
++	mt7915_init_led_mux(phy->dev);
++
+ 	mt76_update_survey(mphy);
+ 	if (++mphy->mac_work_count == 5) {
+ 		mphy->mac_work_count = 0;

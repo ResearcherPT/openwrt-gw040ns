@@ -1,0 +1,60 @@
+#!/bin/sh
+# GW040-NS front-panel LED policy.
+#
+# Older images left the LAN PHY LEDs without triggers (so all four stayed in
+# their power-on state) and wired the PON/Internet LEDs to Wi-Fi interfaces.
+# Recreate the whole map on every new rootfs so a restored /etc/config/system
+# cannot keep the stale sections.
+#
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions.sh
+
+[ "$(board_name)" = "vnpt,g040-ns" ] || exit 0
+
+while uci -q delete system.@led[0]; do :; done
+
+add_led() {
+	local name="$1"
+	local sysfs="$2"
+	local trigger="$3"
+	local dev="$4"
+	local mode="$5"
+	local section
+
+	section="$(uci add system led)" || return 1
+	uci set "system.$section.name=$name"
+	uci set "system.$section.sysfs=$sysfs"
+	uci set "system.$section.trigger=$trigger"
+	[ -n "$dev" ] && uci set "system.$section.dev=$dev"
+	[ -n "$mode" ] && uci set "system.$section.mode=$mode"
+}
+
+# 01 power: on once userspace owns the LED.
+add_led power green:power default-on
+
+# 01 PON: solid while the ONU is registered (OMCI control channel up).
+add_led pon green:status-1 netdev omci link
+
+# 01 LOS: red, held off by default.  The xPON driver owns optical safety; it
+# must not depend on a userspace LED trigger to keep the laser gated.
+add_led los red:status-2 none
+
+# 01 ENET/Internet: on when the PON data path is forwarding.
+add_led internet green:wan-online netdev pon "link tx rx"
+
+# 04 LAN: one switch-PHY LED per copper port (GPIO22-25, PHY LED0).
+add_led lan1 mt7530-0:09:green:lan netdev lan1 "link tx rx"
+add_led lan2 mt7530-0:0a:green:lan netdev lan2 "link tx rx"
+add_led lan3 mt7530-0:0b:green:lan netdev lan3 "link tx rx"
+add_led lan4 mt7530-0:0c:green:lan netdev lan4 "link tx rx"
+
+# 2.4/5 GHz: MT7916 LED pins.  g040ns-wlan-led (S97) drives them from the AP
+# netdev counters only, with a throughput-proportional hardware blink, so the
+# 2.4 GHz LED ignores the 2.4 GHz STA uplink that carries the WAN.  default-on
+# is only a safe fallback if the helper is not running.
+add_led wlan2g mt76-phy0 default-on
+add_led wlan5g mt76-phy1 default-on
+
+uci commit system
+exit 0

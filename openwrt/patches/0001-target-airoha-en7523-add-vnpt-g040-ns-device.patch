@@ -1,0 +1,44 @@
+diff --git a/target/linux/airoha/image/en7523.mk b/target/linux/airoha/image/en7523.mk
+index 7df19bd..7337527 100644
+--- a/target/linux/airoha/image/en7523.mk
++++ b/target/linux/airoha/image/en7523.mk
+@@ -146,3 +146,39 @@ define Device/tplink_xx230v-v1
+                      kmod-mt7915e kmod-mt7915-firmware kmod-mt7916-firmware
+ endef
+ TARGET_DEVICES += tplink_xx230v-v1
++
++# Append this fragment to target/linux/airoha/image/en7523.mk.
++#
++# Do not inherit Device/Uboot-FitImage: that profile assumes a replacement
++# U-Boot and UBI layout.  GW040-NS keeps its verified vendor U-Boot and boots
++# the FIT initramfs from RAM first.
++
++# VNPT G040-NS local RAM-boot profile
++define Device/vnpt_g040_ns
++  $(Device/FitImage)
++  DEVICE_VENDOR := VNPT
++  DEVICE_MODEL := GW040-NS
++  DEVICE_DTS := en7523-vnpt-g040-ns
++
++  # GPON core (clean-room) + interactive provisioning/persistence.
++  DEVICE_PACKAGES += airoha-en7523-npu-firmware kmod-airoha-xpon \
++                     airoha-xpon-calibration xpond xpon-wan xpon-config \
++                     ppp ppp-mod-pppoe
++
++  # WiFi (MT7916 + MT7915 HIF2): WPA3-capable auth, regdb (country VN), tools.
++  DEVICE_PACKAGES += kmod-mt7915e kmod-mt7916-firmware \
++                     wpad-mbedtls wireless-regdb iwinfo hostapd-utils
++
++  # LuCI over mbedtls (matches wpad-mbedtls). Keep the package manager so
++  # optional tools (Tor, WireGuard, OpenVPN, AdGuard Home) can be installed
++  # later with apk without being baked into the rootfs.
++  DEVICE_PACKAGES += luci luci-ssl ca-bundle luci-app-firewall \
++                     luci-app-package-manager luci-proto-ppp
++
++  # Routing acceleration retained; SQM/WireGuard/UPnP/ttyd/WoL are optional
++  # apk installs now.
++  DEVICE_PACKAGES += kmod-nft-offload kmod-crypto-hw-eip93 irqbalance \
++                     kmod-button-hotplug kmod-leds-gpio
++endef
++TARGET_DEVICES += vnpt_g040_ns
++# END VNPT G040-NS local RAM-boot profile

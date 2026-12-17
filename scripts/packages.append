@@ -1,0 +1,30 @@
+# Optional package selection for a GW040-NS image.
+#
+# The device profile in openwrt/patches/0001 already brings the base system:
+# LuCI over mbedtls, Wi-Fi, PPPoE, the clean-room xPON stack, and the LED
+# helpers.  Everything below is optional and is deliberately NOT baked into
+# the minimal image.  Install it later with `apk` (the image ships
+# luci-app-package-manager), or append the lines you want to a build .config.
+#
+# Rule: the value must be exactly "y", never "m".  CONFIG_PACKAGE_foo=m only
+# BUILDS the package; it does not install it into the rootfs.
+
+# --- Privacy / DNS (slot A of the reference unit uses these) ----------------
+# CONFIG_PACKAGE_tor=y
+# CONFIG_PACKAGE_tor-hs=y
+# CONFIG_PACKAGE_luci-app-tor=y
+# CONFIG_PACKAGE_adguardhome=y
+# CONFIG_PACKAGE_luci-app-adguardhome=y
+
+# --- Temperature / statistics ----------------------------------------------
+# CONFIG_PACKAGE_luci-app-statistics=y
+# CONFIG_PACKAGE_collectd=y
+# CONFIG_PACKAGE_collectd-mod-thermal=y
+# CONFIG_PACKAGE_collectd-mod-sensors=y
+# CONFIG_PACKAGE_lm-sensors=y
+# CONFIG_PACKAGE_rrdtool1=y
+
+# --- Diagnostics ------------------------------------------------------------
+# CONFIG_PACKAGE_iperf3=y
+# CONFIG_PACKAGE_tcpdump=y
+# CONFIG_PACKAGE_iwinfo=y

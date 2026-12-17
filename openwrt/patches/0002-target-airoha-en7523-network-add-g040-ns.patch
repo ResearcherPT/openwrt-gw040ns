@@ -1,0 +1,14 @@
+diff --git a/target/linux/airoha/en7523/base-files/etc/board.d/02_network b/target/linux/airoha/en7523/base-files/etc/board.d/02_network
+index a956f32..8b6535b 100644
+--- a/target/linux/airoha/en7523/base-files/etc/board.d/02_network
++++ b/target/linux/airoha/en7523/base-files/etc/board.d/02_network
+@@ -11,7 +11,8 @@ setup_interfaces()
+   local board="$1"
+ 
+   case "$board" in
+-  airoha,en7523-evb)
++  airoha,en7523-evb | \
++  vnpt,g040-ns)
+     ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
+     ;;
+   genexis,arcee | \

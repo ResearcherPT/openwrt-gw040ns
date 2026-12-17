@@ -1,0 +1,108 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# GW040-NS: AP-only, throughput-proportional WLAN LED driver.
+#
+# The MT7916 exposes one LED classdev per wiphy (mt76-phy0/1), and
+# mac80211's phyXtpt trigger counts every frame seen by that phy.  In a
+# WiFi-relay deployment the 2.4 GHz radio is both the AP and the STA uplink
+# that carries the WAN, so phy0tpt made the 2.4 GHz WLAN LED blink for 5 GHz
+# internet traffic.  Poll only the AP netdev counters and program the LED
+# hardware blink directly instead.
+#
+# The tier table mirrors mt76_tpt_blink[] in
+# package/kernel/mt76/012-mt76-faster-tpt-blink-at-high-throughput.patch.
+# Keep the two in sync.
+
+set -u
+
+PHYS="0 1"
+
+led_dir() { printf '/sys/class/leds/mt76-phy%s' "$1"; }
+
+active_trigger() {
+	tr ' ' '\n' < "$1/trigger" 2>/dev/null | sed -n 's/^\[\(.*\)\]$/\1/p'
+}
+
+write_if_changed() {
+	# $1 = file, $2 = value
+	[ -e "$1" ] || return 0
+	[ "$(cat "$1" 2>/dev/null)" = "$2" ] || printf '%s\n' "$2" > "$1" 2>/dev/null
+}
+
+led_solid() {
+	d=$(led_dir "$1")
+	[ -d "$d" ] || return 0
+	[ "$(active_trigger "$d")" = none ] || echo none > "$d/trigger" 2>/dev/null
+	write_if_changed "$d/brightness" 1
+}
+
+led_off() {
+	d=$(led_dir "$1")
+	[ -d "$d" ] || return 0
+	[ "$(active_trigger "$d")" = none ] || echo none > "$d/trigger" 2>/dev/null
+	write_if_changed "$d/brightness" 0
+}
+
+led_blink() {
+	d=$(led_dir "$1")
+	[ -d "$d" ] || return 0
+	[ "$(active_trigger "$d")" = timer ] || echo timer > "$d/trigger" 2>/dev/null
+	write_if_changed "$d/delay_on" "$2"
+	write_if_changed "$d/delay_off" "$3"
+}
+
+# Kbit/s -> blink_time in ms; empty output means "solid".
+blink_time() {
+	if   [ "$1" -gt 614400 ]; then echo 30
+	elif [ "$1" -gt 307200 ]; then echo 50
+	elif [ "$1" -gt 204800 ]; then echo 80
+	elif [ "$1" -gt 102400 ]; then echo 110
+	elif [ "$1" -gt  71680 ]; then echo 130
+	elif [ "$1" -gt  51200 ]; then echo 150
+	elif [ "$1" -gt  20480 ]; then echo 170
+	elif [ "$1" -gt  10240 ]; then echo 190
+	elif [ "$1" -gt   5120 ]; then echo 220
+	elif [ "$1" -gt   1024 ]; then echo 260
+	fi
+}
+
+prev0_rx=; prev0_tx=; prev1_rx=; prev1_tx=
+
+while :; do
+	for phy in $PHYS; do
+		dev=/sys/class/net/phy${phy}-ap0
+
+		if [ ! -e "$dev/statistics/rx_bytes" ] ||
+		   [ "$(cat "$dev/carrier" 2>/dev/null)" != 1 ]; then
+			led_off "$phy"
+			eval "prev${phy}_rx=; prev${phy}_tx="
+			continue
+		fi
+
+		rx=$(cat "$dev/statistics/rx_bytes")
+		tx=$(cat "$dev/statistics/tx_bytes")
+		eval "prx=\$prev${phy}_rx; ptx=\$prev${phy}_tx"
+		eval "prev${phy}_rx=$rx; prev${phy}_tx=$tx"
+
+		if [ -z "$prx" ]; then
+			led_solid "$phy"
+			continue
+		fi
+
+		delta=$(( (rx - prx) + (tx - ptx) ))
+		[ "$delta" -lt 0 ] && delta=0
+		tpt=$(( (delta + 127) / 128 ))
+
+		bt=$(blink_time "$tpt")
+		if [ -z "$bt" ]; then
+			led_solid "$phy"
+		else
+			on=$(( bt / 2 ))
+			off=$(( bt - on ))
+			led_blink "$phy" "$on" "$off"
+		fi
+	done
+
+	sleep 1
+done

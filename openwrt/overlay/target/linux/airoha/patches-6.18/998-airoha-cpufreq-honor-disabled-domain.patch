@@ -1,0 +1,50 @@
+From: VNPT GW040-NS clean-room bring-up <noreply@localhost>
+Subject: [PATCH] cpufreq: airoha: honor a disabled CPU performance domain
+
+Some EN7523 boards must retain the CPU rate selected by the bootloader when
+the ATF frequency SMC is unavailable.  Allow the board DTS to disable the
+CPU performance-domain provider without making the root-compatible
+airoha-cpufreq shim repeatedly try to attach to an unavailable domain.
+
+The CPU node remains the source of truth: if its first power-domain phandle
+is present but disabled, load the shim as an intentional no-op.  Other Airoha
+boards and enabled providers retain the existing behaviour.
+
+--- a/drivers/cpufreq/airoha-cpufreq.c
++++ b/drivers/cpufreq/airoha-cpufreq.c
+@@ -312,9 +312,25 @@ static const struct of_device_id airoha_c
+ static int __init airoha_cpufreq_init(void)
+ {
+ 	struct device_node *np = of_find_node_by_path("/");
++	struct device_node *cpu_np, *domain_np;
+ 	const struct of_device_id *match;
+ 	int ret;
+ 
++	/* A board may deliberately keep the bootloader CPU rate when no safe
++	 * firmware-mediated transition exists.  Do not register the synthetic
++	 * cpufreq device in that case: its probe would otherwise defer forever
++	 * while trying to attach the disabled performance domain. */
++	cpu_np = of_get_cpu_node(0, NULL);
++	domain_np = cpu_np ? of_parse_phandle(cpu_np, "power-domains", 0) : NULL;
++	of_node_put(cpu_np);
++	if (domain_np && !of_device_is_available(domain_np)) {
++		of_node_put(domain_np);
++		pr_info("airoha-cpufreq: disabled by DT; retaining bootloader CPU rate\n");
++		of_node_put(np);
++		return 0;
++	}
++	of_node_put(domain_np);
++
+ 	if (!np)
+ 		return -ENODEV;
+ 
+@@ -341,6 +357,9 @@ module_init(airoha_cpufreq_init);
+ 
+ static void __exit airoha_cpufreq_exit(void)
+ {
++	if (!cpufreq_pdev)
++		return;
++
+ 	platform_device_unregister(cpufreq_pdev);
+ 	platform_driver_unregister(&airoha_cpufreq_driver);
+ }

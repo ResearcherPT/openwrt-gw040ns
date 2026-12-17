@@ -1,0 +1,54 @@
+#!/bin/sh
+# GW040-NS: bật Wi-Fi ngay khi khởi động (bản initramfs).
+#
+# Chạy ở first-boot (S10boot -> uci-defaults) SAU khi mac80211 đã dò radio.
+# Đặt SSID + mật khẩu ngẫu nhiên theo từng lần first-boot + regdomain VN và mở
+# radio. Nếu người dùng đã persist /etc/config/wireless riêng thì bản đó được
+# khôi phục ở S90
+# (xpon-config restore) và ĐÈ LÊN mặc định này.
+#
+# BẢO MẬT: không nhúng shared key công khai vào image. Credential first-boot
+# chỉ được ghi mode 0600 trong RAM để quản trị viên đang nối LAN đọc một lần.
+# SPDX-License-Identifier: GPL-2.0-only
+
+. /lib/functions.sh
+[ "$(board_name)" = "vnpt,g040-ns" ] || exit 0
+
+# Sinh cấu hình wireless từ radio đã dò nếu chưa có.
+[ -s /etc/config/wireless ] || /sbin/wifi config 2>/dev/null
+[ -s /etc/config/wireless ] || exit 0
+
+SSID="OpenWrt-G040NS"
+RAND="$(tr -d '-' </proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-16)"
+[ "${#RAND}" -eq 16 ] || exit 0
+KEY="G040NS-${RAND}"
+
+umask 077
+{
+	printf 'SSID=%s\n' "$SSID"
+	printf 'KEY=%s\n' "$KEY"
+} > /etc/g040ns-wifi-default
+
+# Radio: regdomain VN, mở, chọn HE mode theo băng tần.
+for dev in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-device$/\1/p"); do
+	uci -q set "wireless.$dev.country=VN"
+	uci -q set "wireless.$dev.disabled=0"
+	case "$(uci -q get "wireless.$dev.band")" in
+		2g) uci -q set "wireless.$dev.htmode=HE40" ;;
+		5g) uci -q set "wireless.$dev.htmode=HE80" ;;
+	esac
+done
+
+# Iface AP: SSID/WPA2+WPA3, gắn vào LAN.
+for ifc in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do
+	uci -q set "wireless.$ifc.mode=ap"
+	uci -q set "wireless.$ifc.network=lan"
+	uci -q set "wireless.$ifc.ssid=$SSID"
+	uci -q set "wireless.$ifc.encryption=sae-mixed"
+	uci -q set "wireless.$ifc.key=$KEY"
+	uci -q set "wireless.$ifc.ieee80211w=1"
+	uci -q set "wireless.$ifc.disabled=0"
+done
+
+uci -q commit wireless
+exit 0
