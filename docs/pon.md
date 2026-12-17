@@ -41,17 +41,19 @@ QDMA TX ring 6 is known not to transmit reliably; the nftables rule
 `20-g040ns-txq6-fix.nft` moves priority-6 packets to queue 0.  This is why
 wired SSH works even though dropbear marks its listening socket priority 6.
 
-## Per-unit BOB and NPU blobs
+## Per-unit BOB and NPU firmware
 
 `airoha_xpon` refuses to proceed without the 225-byte BOB at
 `/lib/firmware/airoha/g040ns-en7571-bob.bin`, and checks that its CRC32C
-matches the `airoha,bob-crc32c` property in the DTS.  The two NPU firmware
-blobs are loaded by the datapath.  All three are private and live in
-`.g040ns-private/`:
+matches the `airoha,bob-crc32c` property in the DTS.  The BOB is
+per-device and stays in `.g040ns-private/`:
 
 * `g040ns-en7571-bob.bin`
-* `en7523_npu_data.bin`
-* `en7523_npu_rv32.bin`
+
+The two NPU firmware blobs (`en7523_npu_data.bin`, `en7523_npu_rv32.bin`)
+are loaded by the datapath, are the same on every GW040-NS, and ship with
+the overlay package under
+`openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files/`.
 
 The DTS in this repository ships `airoha,bob-crc32c = <0x00000000>;` as a
 placeholder.  Set it to your unit's value before building.

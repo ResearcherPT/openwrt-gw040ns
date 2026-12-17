@@ -13,7 +13,8 @@
 #   2. copies  openwrt/overlay/.         (new files: board DTS, kernel patches,
 #                                         mt76 patches, base-files, xPON packages)
 #   3. verifies the kernel/userspace UAPI headers are identical
-#   4. stages the per-device BOB/EEPROM/NPU blobs from .g040ns-private/
+#   4. verifies the generic NPU firmware files travel with the overlay
+#   5. stages the per-device BOB/EEPROM blobs from .g040ns-private/
 #
 # It does not fetch feeds, configure, or build.  See docs/building.md.
 
@@ -62,6 +63,11 @@ apply_patch "$ROOT/openwrt/patches/0003-generic-init-ubi-overlayfs-persist.patch
 apply_patch "$ROOT/openwrt/patches/0004-en7523-uci-defaults-enable-hw-offload.patch" \
     "vnpt,g040-ns" "target/linux/airoha/en7523/base-files/etc/uci-defaults/99-enable-hw-offload"
 
+NPU_DIR="$ROOT/openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files"
+for f in en7523_npu_data.bin en7523_npu_rv32.bin; do
+    [ -s "$NPU_DIR/$f" ] || die "missing generic NPU firmware: $NPU_DIR/$f"
+done
+
 rsync -a "$ROOT/openwrt/overlay/." "$TREE/"
 echo "[+] overlay copied"
 
@@ -74,9 +80,7 @@ echo "[+] UAPI headers match"
 PRIV="$ROOT/.g040ns-private"
 missing=0
 for f in g040ns-en7571-bob.bin \
-         en7523-vnpt-g040-ns-mt7916-eeprom.bin \
-         en7523_npu_data.bin \
-         en7523_npu_rv32.bin; do
+         en7523-vnpt-g040-ns-mt7916-eeprom.bin; do
     [ -f "$PRIV/$f" ] || { echo "missing private asset: $PRIV/$f" >&2; missing=1; }
 done
 if [ "$missing" -ne 0 ]; then
@@ -84,9 +88,8 @@ if [ "$missing" -ne 0 ]; then
 error: per-device blobs are required to compile this board:
   - g040ns-en7571-bob.bin                   EN7571 BOSA calibration (225 B)
   - en7523-vnpt-g040-ns-mt7916-eeprom.bin   MT7916 EEPROM (4 KiB)
-  - en7523_npu_data.bin                     EN7523 NPU data
-  - en7523_npu_rv32.bin                     EN7523 NPU firmware
-They are intentionally not in git.  See docs/wifi.md and docs/pon.md.
+The generic EN7523 NPU firmware is shipped with the overlay package.
+The per-device blobs are intentionally not in git.  See docs/wifi.md and docs/pon.md.
 EOF
     exit 1
 fi
@@ -97,12 +100,7 @@ install -m 600 "$PRIV/g040ns-en7571-bob.bin" \
 install -d "$TREE/target/linux/airoha/dts"
 install -m 600 "$PRIV/en7523-vnpt-g040-ns-mt7916-eeprom.bin" \
     "$TREE/target/linux/airoha/dts/en7523-vnpt-g040-ns-mt7916-eeprom.bin"
-install -d "$TREE/package/firmware/airoha-en7523-npu-firmware/files"
-install -m 600 "$PRIV/en7523_npu_data.bin" \
-    "$TREE/package/firmware/airoha-en7523-npu-firmware/files/en7523_npu_data.bin"
-install -m 600 "$PRIV/en7523_npu_rv32.bin" \
-    "$TREE/package/firmware/airoha-en7523-npu-firmware/files/en7523_npu_rv32.bin"
-echo "[+] private assets staged (0600)"
+echo "[+] private per-device assets staged (0600)"
 
 exclude="$TREE/.git/info/exclude"
 if ! grep -qxF '/.g040ns-private/' "$exclude" 2>/dev/null; then

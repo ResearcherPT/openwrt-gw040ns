@@ -4,8 +4,9 @@
 
 * Linux host with the usual OpenWrt build dependencies.
 * `git`, `rsync`, `patch`, and a C toolchain.
-* The four private blobs in `.g040ns-private/` (see [`wifi.md`](wifi.md) and
-  [`pon.md`](pon.md)).
+* The two per-device blobs in `.g040ns-private/` (see [`wifi.md`](wifi.md)
+  and [`pon.md`](pon.md)); the generic NPU firmware is already in the
+  overlay package.
 * The board DTS placeholders replaced before building a hardware image:
   * `local-mac-address` in `&gdm1` and `&gdm2`
   * `airoha,bob-crc32c` (CRC32C of the 225-byte BOB)
@@ -56,10 +57,10 @@ The script:
 1. applies `openwrt/patches/0001`-`0004` to tracked files
    (`en7523.mk`, `02_network`, `init`, `99-enable-hw-offload`);
 2. copies `openwrt/overlay/.` into the tree (board DTS, DTSI, kernel
-   patches, base-files, mt76 patches, xPON packages);
+   patches, base-files, mt76 patches, xPON packages, generic NPU firmware);
 3. checks the kernel and userspace `airoha_xpon_uapi.h` are byte-identical;
-4. stages the four private blobs with mode `0600` and adds
-   `/.g040ns-private/` to `.git/info/exclude`.
+4. stages the two per-device blobs (BOB and EEPROM) with mode `0600` and
+   adds `/.g040ns-private/` to `.git/info/exclude`.
 
 ## 4. Configure and build
 

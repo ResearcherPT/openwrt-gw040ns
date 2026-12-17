@@ -6,8 +6,9 @@ Option B images as a GitHub release.
 
 ## What the workflow does
 
-1. Decodes the four per-device blobs from repository secrets into
-   `.g040ns-private/` (never committed, never uploaded as a source asset).
+1. Decodes the two per-device blobs (BOB and EEPROM) from repository
+   secrets into `.g040ns-private/` (never committed, never uploaded as a
+   source asset).
 2. Fetches the pinned OpenWrt commit from the GitHub mirror in
    `scripts/pin.env`:
 
@@ -22,9 +23,10 @@ Option B images as a GitHub release.
    mirror if needed.
 
 3. Applies `openwrt/patches/` and `openwrt/overlay/` with
-   `scripts/apply-overlay.sh`, copies the Option B DTS pair into the tree,
-   replaces the placeholder MACs from secrets, and computes/inserts
-   `airoha,bob-crc32c` from the decoded BOB.
+   `scripts/apply-overlay.sh` (including the committed generic NPU
+   firmware), copies the Option B DTS pair into the tree, replaces the
+   placeholder MACs from secrets, and computes/inserts `airoha,bob-crc32c`
+   from the decoded BOB.
 4. Runs `scripts/build-firmware.sh` and `scripts/build-ab-images.py`.
 5. Creates a release tagged `build-<12-char commit hash>`:
    * **title**: the commit subject;
@@ -48,10 +50,14 @@ printed in logs.
 |---|---|---|
 | `G040NS_BOB_B64` | base64 | 225-byte EN7571 BOSA calibration (`g040ns-en7571-bob.bin`) |
 | `G040NS_EEPROM_B64` | base64 | 4 KiB MT7916 EEPROM (`en7523-vnpt-g040-ns-mt7916-eeprom.bin`) |
-| `G040NS_NPU_DATA_B64` | base64 | EN7523 NPU data blob |
-| `G040NS_NPU_RV32_B64` | base64 | EN7523 NPU RV32 firmware blob |
 | `G040NS_MAC_GDM1` | text | unit's GDM1 MAC, e.g. `aa:bb:cc:dd:ee:ff` |
 | `G040NS_MAC_GDM2` | text | unit's GDM2 MAC, e.g. `aa:bb:cc:dd:ee:ff` |
+
+The generic EN7523 NPU firmware (`en7523_npu_data.bin`,
+`en7523_npu_rv32.bin`) is the same for every GW040-NS and is committed
+under
+`openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files/`, so
+it needs no secret.
 
 The workflow derives the BOB CRC32C itself, so no separate CRC secret is
 needed.  If any secret is missing or malformed, the workflow fails in the
@@ -63,8 +69,6 @@ or committed files:
 ```sh
 base64 -w0 .g040ns-private/g040ns-en7571-bob.bin
 base64 -w0 .g040ns-private/en7523-vnpt-g040-ns-mt7916-eeprom.bin
-base64 -w0 .g040ns-private/en7523_npu_data.bin
-base64 -w0 .g040ns-private/en7523_npu_rv32.bin
 ```
 
 ## Privacy note

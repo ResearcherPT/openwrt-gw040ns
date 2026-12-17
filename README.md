@@ -5,10 +5,10 @@ OpenWrt board support for the **VNPT iGate GW040-NS** GPON ONU
 MT7916 + MT7915 Wi-Fi 6, 4x GbE).
 
 This repository carries the board overlay, the edits to tracked OpenWrt
-files (as a patch series), the clean-room xPON packages, host-side helpers,
-and the documentation for building and flashing an image.  It does **not**
-carry the OpenWrt source tree, vendor firmware blobs, or per-device
-calibration.
+files (as a patch series), the clean-room xPON packages, the generic
+EN7523 NPU firmware, host-side helpers, and the documentation for
+building and flashing an image.  It does **not** carry the OpenWrt
+source tree or per-device calibration blobs.
 
 ## Status
 
@@ -56,16 +56,20 @@ a full NAND backup.
 └── tools/                        host-side build/flash/probe helpers
 ```
 
-Private per-device blobs live in `.g040ns-private/` and are gitignored:
+Per-device blobs live in `.g040ns-private/` and are gitignored:
 
 | File | Purpose |
 |---|---|
 | `g040ns-en7571-bob.bin` | 225-byte EN7571 BOSA calibration |
 | `en7523-vnpt-g040-ns-mt7916-eeprom.bin` | 4 KiB MT7916 EEPROM |
-| `en7523_npu_data.bin`, `en7523_npu_rv32.bin` | EN7523 NPU firmware |
 
 They are required to compile this board but must never be published.  See
 [`docs/wifi.md`](docs/wifi.md) and [`docs/pon.md`](docs/pon.md).
+
+The generic EN7523 NPU firmware (`en7523_npu_data.bin`,
+`en7523_npu_rv32.bin`) is the same for every GW040-NS and ships with the
+overlay package under
+`openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files/`.
 
 ## Building
 
@@ -82,9 +86,9 @@ cp scripts/feeds.conf owrt/feeds.conf
 ```
 
 The device profile `vnpt_g040_ns` is selected automatically.  The build
-expects the four private blobs above to be present in `.g040ns-private/`.
-To produce the Option B dual-slot kernel, SquashFS rootfs, combined
-sysupgrade and 16 MiB installer images, run:
+expects the two per-device blobs above to be present in
+`.g040ns-private/`.  To produce the Option B dual-slot kernel, SquashFS
+rootfs, combined sysupgrade and 16 MiB installer images, run:
 
 ```sh
 # copy openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab*.{dts,dtsi}
@@ -100,7 +104,7 @@ the NAND partition maps, and the Option B slot budgets (4.25 MiB kernel +
 
 The GitHub Actions workflow in `.github/workflows/build.yml` runs the same
 flow and publishes the A/B images as a GitHub release on every push to
-`master`.  It reads the per-device blobs, MACs and BOB from repository
+`master`.  It reads the per-device blobs and MACs from repository
 secrets; see [`docs/ci.md`](docs/ci.md) for the secret names and setup.
 
 ## Flashing

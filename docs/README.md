@@ -17,9 +17,10 @@
 * `mtdN` numbering and labels follow the **Option B** map in
   `openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab-nand.dtsi`
   unless a section explicitly talks about the installer map.
-* Per-device material is never committed: BOB/EEPROM/NPU blobs, full NAND
+* Per-device material is never committed: BOB/EEPROM blobs, full NAND
   backups, stock firmware dumps, credentials and extracted configuration
-  stay in `.g040ns-private/` or outside the repository.
+  stay in `.g040ns-private/` or outside the repository.  The generic
+  EN7523 NPU firmware is committed with its overlay package.
 * The board DTS ships locally administered placeholder MACs and a
   placeholder `airoha,bob-crc32c`; replace them with values from the unit
   before building an image that should run on hardware.

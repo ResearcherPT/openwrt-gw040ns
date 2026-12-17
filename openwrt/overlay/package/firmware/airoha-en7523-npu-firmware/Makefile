@@ -1,5 +1,6 @@
-# Local package: files are extracted from the stock firmware owned by the user.
-# Do not redistribute the two binary blobs without checking their licence.
+# Generic EN7523 NPU firmware: the same for every GW040-NS, extracted from
+# stock firmware.  Shipped with the overlay package; verify redistribution
+# terms before making the repository public.
 
 include $(TOPDIR)/rules.mk
 

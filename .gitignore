@@ -23,7 +23,12 @@ __pycache__/
 *.tar.gz
 *.tar.zst
 
-# Per-device private data.  Never commit BOB/EEPROM/NPU blobs, full-flash
+# Generic EN7523 NPU firmware is the same for every GW040-NS and ships with
+# the board overlay.  The per-device BOB and MT7916 EEPROM stay private.
+!openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files/en7523_npu_data.bin
+!openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files/en7523_npu_rv32.bin
+
+# Per-device private data.  Never commit BOB/EEPROM blobs, full-flash
 # dumps, stock firmware images, credentials, or extracted configuration.
 .g040ns-private/
 *.dump

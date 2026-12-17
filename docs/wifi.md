@@ -47,15 +47,18 @@ mediatek,eeprom-data = /incbin/("en7523-vnpt-g040-ns-mt7916-eeprom.bin");
 ```
 
 and the xPON node carries the CRC32C of the 225-byte EN7571 BOB.  Neither
-blob belongs in git:
+per-device blob belongs in git:
 
 * `en7523-vnpt-g040-ns-mt7916-eeprom.bin` is 4 KiB with the unit's MAC
   addresses programmed at offsets `0x004` and `0x00A`.
 * `g040ns-en7571-bob.bin` is the per-unit BOSA calibration; `airoha_xpon`
   refuses to proceed if its size is not 225 bytes or its CRC32C does not
   match `airoha,bob-crc32c`.
-* `en7523_npu_data.bin` and `en7523_npu_rv32.bin` are the NPU firmware
-  blobs loaded by the xPON datapath.
+
+The NPU firmware blobs `en7523_npu_data.bin` and `en7523_npu_rv32.bin`
+are loaded by the xPON datapath.  They are the same on every GW040-NS
+and ship with the overlay package at
+`openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files/`.
 
 The EEPROM can be extracted from your own unit's stock rootfs at
 `/usr/etc/Wireless/RT2860AP_AC/RT30xxEEPROM.bin` and programmed with the

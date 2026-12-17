@@ -20,8 +20,6 @@ jobs:
     env:
       G040NS_BOB_B64: ${{ secrets.G040NS_BOB_B64 }}
       G040NS_EEPROM_B64: ${{ secrets.G040NS_EEPROM_B64 }}
-      G040NS_NPU_DATA_B64: ${{ secrets.G040NS_NPU_DATA_B64 }}
-      G040NS_NPU_RV32_B64: ${{ secrets.G040NS_NPU_RV32_B64 }}
       G040NS_MAC_GDM1: ${{ secrets.G040NS_MAC_GDM1 }}
       G040NS_MAC_GDM2: ${{ secrets.G040NS_MAC_GDM2 }}
       GH_TOKEN: ${{ github.token }}
@@ -55,17 +53,11 @@ jobs:
 
           decode G040NS_BOB_B64 .g040ns-private/g040ns-en7571-bob.bin
           decode G040NS_EEPROM_B64 .g040ns-private/en7523-vnpt-g040-ns-mt7916-eeprom.bin
-          decode G040NS_NPU_DATA_B64 .g040ns-private/en7523_npu_data.bin
-          decode G040NS_NPU_RV32_B64 .g040ns-private/en7523_npu_rv32.bin
 
           [ "$(stat -c%s .g040ns-private/g040ns-en7571-bob.bin)" -eq 225 ] \
             || die "G040NS_BOB_B64 must decode to exactly 225 bytes."
           [ "$(stat -c%s .g040ns-private/en7523-vnpt-g040-ns-mt7916-eeprom.bin)" -eq 4096 ] \
             || die "G040NS_EEPROM_B64 must decode to exactly 4096 bytes."
-          [ -s .g040ns-private/en7523_npu_data.bin ] \
-            || die "G040NS_NPU_DATA_B64 decoded empty."
-          [ -s .g040ns-private/en7523_npu_rv32.bin ] \
-            || die "G040NS_NPU_RV32_B64 decoded empty."
 
           for var in G040NS_MAC_GDM1 G040NS_MAC_GDM2; do
             val="${!var:-}"
