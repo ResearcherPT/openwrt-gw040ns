@@ -133,10 +133,28 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			/* Generated per unit by g040ns_stage_openwrt_assets.py. */
-			mediatek,eeprom-data = /incbin/("en7523-vnpt-g040-ns-mt7916-eeprom.bin");
+			/* Calibration and MACs come from this unit's own flash. */
+			mediatek,mtd-eeprom = <&reservearea 0x4c000>;
 			airoha,npu = <&npu>;
 			airoha,eth = <&eth>;
+
+			/*
+			 * ethaddr[0]/[1] are used by GDM1/GDM2, so the next two
+			 * indexes give this unit's 2.4/5 GHz radios unique MACs.
+			 * Upstream mt76 selects the child whose "reg" matches
+			 * phy->band_idx; no per-device value is in this image.
+			 */
+			band@0 {
+				reg = <0>;
+				nvmem-cells = <&ethaddr 2>;
+				nvmem-cell-names = "mac-address";
+			};
+
+			band@1 {
+				reg = <1>;
+				nvmem-cells = <&ethaddr 3>;
+				nvmem-cell-names = "mac-address";
+			};
 
 			/*
 			 * The front-panel 2.4/5 GHz LEDs are wired active-low to
@@ -230,8 +248,9 @@
 	laser-phy = <&en7570>;
 	/* Running-stock board override maps LED action 42 to this active-high gate. */
 	tx-disable-gpios = <&pinctrl 16 GPIO_ACTIVE_HIGH>;
-	/* CRC32C of YOUR unit's 225-byte EN7571 BOB; set this before xPON can probe. */
-	airoha,bob-crc32c = <0x00000000>;
+	/* Per-unit 225-byte BOB is read from reservearea by the driver. */
+	nvmem-cells = <&bob>;
+	nvmem-cell-names = "bob";
 	/*
 	 * Do NOT claim EN7523_XPON_MAC_RST / EN7523_XPON_PHY_RST on this
 	 * pon-mac node.  The base pon_pcs (pcs@1fa08000,
@@ -256,22 +275,18 @@
 
 &gdm1 {
 	status = "okay";
-	/*
-	 * Per-unit LAN MAC.  The value below is a locally administered
-	 * placeholder: replace it with this unit's GDM1 address before building.
-	 */
-	local-mac-address = [02 00 00 00 00 01];
+	/* ethaddr[0] from this unit's U-Boot environment. */
+	nvmem-cells = <&ethaddr 0>;
+	nvmem-cell-names = "mac-address";
 };
 
 &gdm2 {
 	status = "okay";
 	phy-mode = "2500base-x";
 
-	/*
-	 * Per-unit WAN MAC (hidden GDM2 backend).  Replace the placeholder with
-	 * this unit's GDM2 address; pon/omci inherit the same address.
-	 */
-	local-mac-address = [02 00 00 00 00 02];
+	/* ethaddr[1] from this unit's U-Boot environment. */
+	nvmem-cells = <&ethaddr 1>;
+	nvmem-cell-names = "mac-address";
 
 	/*
 	 * The gdm2<->PON-MAC link is an INTERNAL SoC 2500base-x serdes, so it is

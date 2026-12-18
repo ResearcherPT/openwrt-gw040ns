@@ -4,12 +4,9 @@
 
 * Linux host with the usual OpenWrt build dependencies.
 * `git`, `rsync`, `patch`, and a C toolchain.
-* The two per-device blobs in `.g040ns-private/` (see [`wifi.md`](wifi.md)
-  and [`pon.md`](pon.md)); the generic NPU firmware is already in the
-  overlay package.
-* The board DTS placeholders replaced before building a hardware image:
-  * `local-mac-address` in `&gdm1` and `&gdm2`
-  * `airoha,bob-crc32c` (CRC32C of the 225-byte BOB)
+* No per-device blob is needed: the target reads its own EEPROM, BOB and
+  MACs at runtime (see [`wifi.md`](wifi.md) and [`pon.md`](pon.md)).
+  The generic NPU firmware is already in the overlay package.
 
 ## 1. Clone the pinned source tree
 
@@ -59,8 +56,6 @@ The script:
 2. copies `openwrt/overlay/.` into the tree (board DTS, DTSI, kernel
    patches, base-files, mt76 patches, xPON packages, generic NPU firmware);
 3. checks the kernel and userspace `airoha_xpon_uapi.h` are byte-identical;
-4. stages the two per-device blobs (BOB and EEPROM) with mode `0600` and
-   adds `/.g040ns-private/` to `.git/info/exclude`.
 
 ## 4. Configure and build
 
@@ -83,7 +78,7 @@ Typical artifacts in `owrt/bin/targets/airoha/en7523/`:
 ## 5. Build the Option B dual-slot images
 
 The standard image is the installer/combined sysupgrade.  To repack it into
-the files the A/B dispatcher boots, put the per-device Option B DTS in the
+the files the A/B dispatcher boots, copy the Option B DTS pair into the
 tree and run the A/B builder:
 
 ```sh
@@ -91,7 +86,6 @@ cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab-nand.dtsi \
    owrt/target/linux/airoha/dts/
 cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab.dts \
    owrt/target/linux/airoha/dts/
-# edit the copied DTS: real MACs + airoha,bob-crc32c for this unit
 ./scripts/build-ab-images.py owrt
 ```
 
@@ -99,8 +93,8 @@ The builder writes into `dist/ab/` by default:
 
 * `openwrt-airoha-en7523-vnpt_g040_ns-ab-kernel.itb` — pure kernel FIT;
 * `openwrt-airoha-en7523-vnpt_g040_ns-ab-rootfs.squashfs` — SquashFS with
-  the A/B preinit overlayfs, per-slot `firstboot`, upgrade hook,
-  `g040ns-upgrade` and the unit's BOB;
+  the A/B preinit overlayfs, per-slot `firstboot`, upgrade hook and
+  `g040ns-upgrade`;
 * `openwrt-airoha-en7523-vnpt_g040_ns-ab-squashfs-sysupgrade.bin` —
   combined kernel + rootfs for sysupgrade;
 * `openwrt-airoha-en7523-vnpt_g040_ns-ab-installer-initramfs.itb` and

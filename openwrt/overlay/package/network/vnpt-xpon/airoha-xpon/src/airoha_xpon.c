@@ -18,7 +18,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/etherdevice.h>
-#include <linux/firmware.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -670,6 +670,7 @@ struct airoha_xpon {
 	struct gpio_desc *tx_disable;
 	struct regmap *scu;
 	struct i2c_client *laser;
+	struct nvmem_cell *bob_cell;
 	struct reset_control *mac_reset;
 	struct reset_control *phy_reset;
 	int mac_irq;
@@ -694,7 +695,6 @@ struct airoha_xpon {
 	u8 password[AIROHA_XPON_PASSWORD_LEN];
 	bool identity_valid;
 	bool calibration_valid;
-	u32 bob_crc32c;
 	bool pwradc_valid;
 	u16 pwradc_offset;
 	bool adc_cal_valid;
@@ -1025,8 +1025,7 @@ static int xpon_en7571_enable_pwradc(struct airoha_xpon *xpon)
 	return xpon_bosa_update8(xpon, 0x02b4, GENMASK(1, 0), BIT(0));
 }
 
-static int xpon_parse_en7571_bob(struct airoha_xpon *xpon,
-				 const struct firmware *firmware)
+static int xpon_parse_en7571_bob(struct airoha_xpon *xpon, const u8 *bob)
 {
 	u32 apd0, apd1, config, value;
 	u32 rx_point[3];
@@ -1042,7 +1041,7 @@ static int xpon_parse_en7571_bob(struct airoha_xpon *xpon,
 	xpon->tx_power_cal_valid = false;
 	xpon->tx_power_adc_cal = 0;
 	xpon->tx_power_cal = 0;
-	value = get_unaligned_le32(firmware->data + 0x40);
+	value = get_unaligned_le32(bob + 0x40);
 	if (value != U32_MAX && (value & 0xffff) && (value >> 16)) {
 		xpon->tx_power_adc_cal = value & 0xffff;
 		xpon->tx_power_cal = value >> 16;
@@ -1052,13 +1051,13 @@ static int xpon_parse_en7571_bob(struct airoha_xpon *xpon,
 	/* Exact stock behaviour: selector one requests the unsupported quadratic
 	 * fit; every other nibble, including the erased-field marker 0xf, selects
 	 * the piecewise-linear path. */
-	config = get_unaligned_le32(firmware->data + 0x5c);
+	config = get_unaligned_le32(bob + 0x5c);
 	if ((config & 0x0f) == 1)
 		return -EOPNOTSUPP;
 
 	xpon->rx_power_cal_valid = true;
 	for (index = 0; index < ARRAY_SIZE(rx_point); index++) {
-		rx_point[index] = get_unaligned_le32(firmware->data + 0x50 +
+		rx_point[index] = get_unaligned_le32(bob + 0x50 +
 						      index * sizeof(u32));
 		if (rx_point[index] == U32_MAX ||
 		    !(rx_point[index] & 0xffff) || !(rx_point[index] >> 16)) {
@@ -1084,25 +1083,25 @@ static int xpon_parse_en7571_bob(struct airoha_xpon *xpon,
 	xpon->apd_breakpoint_mv[3] = 45600;
 	xpon->apd_period = EN7571_APD_DEFAULT_PERIOD;
 
-	value = get_unaligned_le32(firmware->data + 0x10);
+	value = get_unaligned_le32(bob + 0x10);
 	if (value != U32_MAX) {
 		if (!value || value > INT_MAX / 10)
 			return -ERANGE;
 		xpon->apd_above_mv_c = value * 10;
 	}
-	value = get_unaligned_le32(firmware->data + 0x14);
+	value = get_unaligned_le32(bob + 0x14);
 	if (value != U32_MAX) {
 		if (!value || value > INT_MAX / 10)
 			return -ERANGE;
 		xpon->apd_below_mv_c = value * 10;
 	}
-	value = get_unaligned_le32(firmware->data + 0x18);
+	value = get_unaligned_le32(bob + 0x18);
 	if (value != U32_MAX) {
 		if (!value || value > INT_MAX / 10)
 			return -ERANGE;
 		xpon->apd_ref_mv = value * 10;
 	}
-	value = get_unaligned_le32(firmware->data + 0x1c);
+	value = get_unaligned_le32(bob + 0x1c);
 	if (value != U32_MAX) {
 		if (value > U16_MAX)
 			return -ERANGE;
@@ -1110,8 +1109,8 @@ static int xpon_parse_en7571_bob(struct airoha_xpon *xpon,
 					 EN7571_APD_MIN_PERIOD);
 	}
 
-	apd0 = get_unaligned_le32(firmware->data + 0x30);
-	apd1 = get_unaligned_le32(firmware->data + 0x34);
+	apd0 = get_unaligned_le32(bob + 0x30);
+	apd1 = get_unaligned_le32(bob + 0x34);
 	if (apd0 != U32_MAX || apd1 != U32_MAX) {
 		if (apd0 == U32_MAX || apd1 == U32_MAX)
 			return -EBADMSG;
@@ -1128,7 +1127,7 @@ static int xpon_parse_en7571_bob(struct airoha_xpon *xpon,
 		xpon->apd_breakpoint_mv[3] = point[3] * 100;
 	}
 
-	config = get_unaligned_le32(firmware->data + 0x2c);
+	config = get_unaligned_le32(bob + 0x2c);
 	xpon->internal_ddmi = config != 0;
 	if (config == 2)
 		return -EOPNOTSUPP;
@@ -1137,30 +1136,30 @@ static int xpon_parse_en7571_bob(struct airoha_xpon *xpon,
 
 	/* SCL, DOL and ERC use different cur-control loops.  This clean-room
 	 * implementation must not silently substitute adaptive KT for them. */
-	config = get_unaligned_le32(firmware->data + 0x90);
+	config = get_unaligned_le32(bob + 0x90);
 	if (config == 1 || config == 2)
 		return -EOPNOTSUPP;
 	if (config != U32_MAX && config != 0)
 		return -EBADMSG;
-	if (get_unaligned_le32(firmware->data + 0x60) != U32_MAX)
+	if (get_unaligned_le32(bob + 0x60) != U32_MAX)
 		return -EOPNOTSUPP;
-	config = get_unaligned_le32(firmware->data + 0x68);
+	config = get_unaligned_le32(bob + 0x68);
 	if (config == 2 || config == 3)
 		return -EOPNOTSUPP;
 	if (config != U32_MAX && config != 0 && config != 1)
 		return -EBADMSG;
 
-	value = get_unaligned_le32(firmware->data + 0x64);
+	value = get_unaligned_le32(bob + 0x64);
 	if (value == U32_MAX)
 		value = 0x00060020;
 	xpon->kt_factor_high = value;
 	xpon->kt_factor_low = value >> 16;
 	if (xpon->kt_factor_high > 0x3ff || xpon->kt_factor_low > 0x3ff)
 		return -ERANGE;
-	value = get_unaligned_le32(firmware->data);
+	value = get_unaligned_le32(bob);
 	xpon->kt_base_iav = value == U32_MAX ? 0 : value >> 16 & 0xfff;
 
-	value = get_unaligned_le32(firmware->data + 0x24);
+	value = get_unaligned_le32(bob + 0x24);
 	if ((value & 0xffff) == 0xffff)
 		xpon->bosa_temp_offset_mc = 5000;
 	else if ((value & 0xffff) > INT_MAX / 1000)
@@ -1452,16 +1451,16 @@ static int xpon_en7571_apd_control(struct airoha_xpon *xpon)
 }
 
 static int xpon_en7571_txsd_level_set(struct airoha_xpon *xpon,
-				       const struct firmware *firmware)
+				       const u8 *bob)
 {
-	u32 bob = get_unaligned_le32(firmware->data + 0x04);
+	u32 bob_word = get_unaligned_le32(bob + 0x04);
 	u8 saved_mode, mode, txsd;
 	u8 word_data[2];
 	u16 word;
 	s32 first, second, reference, value;
 	int restore_ret, ret;
 
-	if (!xpon->pwradc_valid || bob == U32_MAX)
+	if (!xpon->pwradc_valid || bob_word == U32_MAX)
 		return -ENODATA;
 	ret = xpon_bosa_read(xpon, 0x0000, &saved_mode, 1);
 	if (ret)
@@ -1507,7 +1506,7 @@ static int xpon_en7571_txsd_level_set(struct airoha_xpon *xpon,
 		goto restore_mode;
 	second = (get_unaligned_le16(word_data) & 0x3ff) -
 		 (xpon->pwradc_offset >> 6);
-	reference = ((bob & 0x0fff0000) >> 18) -
+	reference = ((bob_word & 0x0fff0000) >> 18) -
 		    (xpon->pwradc_offset >> 6);
 	value = div_s64((s64)reference * 7 + (s64)(first - second) * 70 +
 			 270, 45);
@@ -1525,9 +1524,9 @@ restore_mode:
 }
 
 static int xpon_en7571_restore_tgen(struct airoha_xpon *xpon,
-				    const struct firmware *firmware)
+				    const u8 *bob)
 {
-	u32 saved = get_unaligned_le32(firmware->data + 0x0c);
+	u32 saved = get_unaligned_le32(bob + 0x0c);
 	u8 timing[4];
 	u32 value;
 	int ret;
@@ -2216,7 +2215,7 @@ static int xpon_en7571_reg_init(struct airoha_xpon *xpon)
 }
 
 static int xpon_en7571_setup_monitors(struct airoha_xpon *xpon,
-				      const struct firmware *firmware)
+				      const u8 *bob)
 {
 	u32 los_thresholds;
 	int ret;
@@ -2235,7 +2234,7 @@ static int xpon_en7571_setup_monitors(struct airoha_xpon *xpon,
 		return ret;
 	/* BOB offset 0x20 carries the per-unit LOS comparator thresholds.  Bit 7
 	 * in the BOSA registers is control state and must be retained. */
-	los_thresholds = get_unaligned_le32(firmware->data + 0x20);
+	los_thresholds = get_unaligned_le32(bob + 0x20);
 	if (los_thresholds != ~0U) {
 		ret = xpon_bosa_update_window_byte(xpon, EN7571_LOS_CTRL1, 3,
 						   0x7f, (u8)los_thresholds);
@@ -4805,14 +4804,14 @@ static void xpon_unregister_netdevs(struct airoha_xpon *xpon)
 }
 
 static int xpon_load_tx_calibration(struct airoha_xpon *xpon,
-				    const struct firmware *firmware)
+				    const u8 *bob)
 {
 	u32 value;
 	u8 bytes[4];
 	int ret;
 
 	/* EN7571 fields are little-endian in the per-unit BOB matrix. */
-	value = get_unaligned_le32(firmware->data);
+	value = get_unaligned_le32(bob);
 	if (value != U32_MAX) {
 		bytes[0] = value >> 16;
 		bytes[1] = value >> 24;
@@ -4826,7 +4825,7 @@ static int xpon_load_tx_calibration(struct airoha_xpon *xpon,
 			return ret;
 	}
 
-	value = get_unaligned_le32(firmware->data + 4);
+	value = get_unaligned_le32(bob + 4);
 	if (value != U32_MAX) {
 		bytes[0] = value >> 16;
 		bytes[1] = value >> 24;
@@ -4844,7 +4843,7 @@ static int xpon_load_tx_calibration(struct airoha_xpon *xpon,
 			return ret;
 	}
 
-	value = get_unaligned_le32(firmware->data + 8);
+	value = get_unaligned_le32(bob + 8);
 	if (value == U32_MAX)
 		return 0;
 	bytes[0] = value >> 16;
@@ -5118,31 +5117,37 @@ static void xpon_disable_blocks(struct airoha_xpon *xpon)
 
 static int xpon_en7571_prepare(struct airoha_xpon *xpon)
 {
-	const struct firmware *firmware;
-	const char *stage = "BOB integrity";
+	const char *stage = "BOB cell";
+	const void *data;
+	u8 bob[XPON_BOB_SIZE];
 	bool bosa_validated = false;
+	size_t len;
 	u32 mode;
 	int ret;
 
-	ret = request_firmware_direct(&firmware, "airoha/g040ns-en7571-bob.bin",
-				      xpon->dev);
-	if (ret)
-		return dev_err_probe(xpon->dev, ret, "missing EN7571 calibration\n");
-
-	if (firmware->size != XPON_BOB_SIZE ||
-	    xpon_crc32c(firmware->data, firmware->size) !=
-		xpon->bob_crc32c) {
-		ret = -EBADMSG;
-		goto out_release;
+	/* Read this unit's EN7571 calibration from the factory partition.
+	 * It is never part of the image and is never written back. */
+	data = nvmem_cell_read(xpon->bob_cell, &len);
+	if (IS_ERR(data))
+		return dev_err_probe(xpon->dev, PTR_ERR(data),
+				     "failed to read EN7571 BOB\n");
+	if (len != sizeof(bob)) {
+		kfree(data);
+		return dev_err_probe(xpon->dev, -EBADMSG,
+				     "EN7571 BOB has %zu bytes, expected %zu\n",
+				     len, sizeof(bob));
 	}
+	memcpy(bob, data, sizeof(bob));
+	kfree(data);
+
 	stage = "BOB mode";
-	mode = get_unaligned_le32(firmware->data + XPON_BOB_MODE_OFFSET);
+	mode = get_unaligned_le32(bob + XPON_BOB_MODE_OFFSET);
 	if (mode != XPON_BOB_MODE_EN7571_GPON) {
 		ret = -ENODEV;
 		goto out_release;
 	}
 	stage = "BOB parser";
-	ret = xpon_parse_en7571_bob(xpon, firmware);
+	ret = xpon_parse_en7571_bob(xpon, bob);
 	if (ret)
 		goto out_release;
 	stage = "I2C hardware ID";
@@ -5216,7 +5221,7 @@ static int xpon_en7571_prepare(struct airoha_xpon *xpon)
 		goto out_release;
 
 	stage = "TGEN restore";
-	ret = xpon_en7571_restore_tgen(xpon, firmware);
+	ret = xpon_en7571_restore_tgen(xpon, bob);
 	if (ret)
 		goto out_release;
 	stage = "temperature conversion";
@@ -5249,11 +5254,11 @@ static int xpon_en7571_prepare(struct airoha_xpon *xpon)
 	if (ret)
 		goto out_release;
 	stage = "Tx calibration load";
-	ret = xpon_load_tx_calibration(xpon, firmware);
+	ret = xpon_load_tx_calibration(xpon, bob);
 	if (ret)
 		goto out_release;
 	stage = "TxSD calibration";
-	ret = xpon_en7571_txsd_level_set(xpon, firmware);
+	ret = xpon_en7571_txsd_level_set(xpon, bob);
 	if (ret == -ENODATA || ret == -ERANGE) {
 		dev_warn(xpon->dev,
 			 "EN7571 TxSD calibration unavailable (%d); retaining hardware value\n",
@@ -5263,7 +5268,7 @@ static int xpon_en7571_prepare(struct airoha_xpon *xpon)
 		goto out_release;
 	}
 	stage = "LOS monitor setup";
-	ret = xpon_en7571_setup_monitors(xpon, firmware);
+	ret = xpon_en7571_setup_monitors(xpon, bob);
 	if (ret)
 		goto out_release;
 	stage = "rogue latch clear";
@@ -5303,7 +5308,6 @@ out_release:
 	 * must make a best effort to close DCL before returning. */
 	if (ret && bosa_validated)
 		xpon_bosa_update_window_byte(xpon, EN7571_DCL_CTRL, 1, BIT(0), 0);
-	release_firmware(firmware);
 	return ret;
 }
 
@@ -9448,14 +9452,15 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr,
 	struct airoha_xpon *xpon = dev_get_drvdata(dev);
 
 	return sysfs_emit(buffer,
-			  "state=%u active=%u calibration=%u pwradc=%u "
+			  "state=%u active=%u bob=%u calibration=%u pwradc=%u "
 			  "offset=%u identity=%u adc=%u rssi=%u efuse=%u "
 			  "optical_loop=%u optical_fault=%u ic_mc=%d "
 			  "bosa_mc=%d env_mc=%d apd_dac=%u ddmi_temp=%d "
 			  "ddmi_voltage=%u ddmi_bias=%u tx_power=%u "
 			  "tx_power_valid=%u rx_power=%u rx_power_valid=%u "
 			  "alarm=%#x\n",
-			  xpon->state, xpon->active, xpon->calibration_valid,
+			  xpon->state, xpon->active, !!xpon->bob_cell,
+			  xpon->calibration_valid,
 			  xpon->pwradc_valid, xpon->pwradc_offset,
 			  xpon->identity_valid, xpon->adc_cal_valid,
 			  xpon->rssi_cal_valid, xpon->efuse_temp_valid,
@@ -9540,12 +9545,6 @@ static int xpon_probe(struct platform_device *pdev)
 	xpon->phy_reset = devm_reset_control_get_optional_exclusive(dev, "phy");
 	if (IS_ERR(xpon->phy_reset))
 		return PTR_ERR(xpon->phy_reset);
-	ret = of_property_read_u32(dev->of_node, "airoha,bob-crc32c",
-				   &xpon->bob_crc32c);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "missing per-device BOB CRC32C\n");
-
 	node = of_parse_phandle(dev->of_node, "laser-phy", 0);
 	if (!node)
 		return dev_err_probe(dev, -EINVAL, "missing laser-phy phandle\n");
@@ -9555,6 +9554,10 @@ static int xpon_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EPROBE_DEFER, "EN7571 I2C client unavailable\n");
 	if (devm_add_action_or_reset(dev, xpon_put_laser, xpon->laser))
 		return -ENOMEM;
+	xpon->bob_cell = devm_nvmem_cell_get(dev, "bob");
+	if (IS_ERR(xpon->bob_cell))
+		return dev_err_probe(dev, PTR_ERR(xpon->bob_cell),
+				     "missing EN7571 BOB nvmem cell\n");
 
 	mutex_init(&xpon->lock);
 	spin_lock_init(&xpon->stats_lock);

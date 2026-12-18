@@ -21,9 +21,9 @@
   backups, stock firmware dumps, credentials and extracted configuration
   stay in `.g040ns-private/` or outside the repository.  The generic
   EN7523 NPU firmware is committed with its overlay package.
-* The board DTS ships locally administered placeholder MACs and a
-  placeholder `airoha,bob-crc32c`; replace them with values from the unit
-  before building an image that should run on hardware.
+* The board DTS contains no per-device value.  MACs, MT7916 EEPROM and
+  EN7571 BOB are read from the target's own `bootloader` and `reservearea`
+  partitions at runtime, so one image serves every unit.
 * Paths starting with `openwrt/` are relative to this repository.  Paths
   inside the OpenWrt tree are written in full, e.g.
   `target/linux/airoha/image/en7523.mk`.

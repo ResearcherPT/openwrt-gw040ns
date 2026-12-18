@@ -56,14 +56,11 @@ a full NAND backup.
 └── tools/                        host-side build/flash/probe helpers
 ```
 
-Per-device blobs live in `.g040ns-private/` and are gitignored:
-
-| File | Purpose |
-|---|---|
-| `g040ns-en7571-bob.bin` | 225-byte EN7571 BOSA calibration |
-| `en7523-vnpt-g040-ns-mt7916-eeprom.bin` | 4 KiB MT7916 EEPROM |
-
-They are required to compile this board but must never be published.  See
+Per-unit calibration is **not** a build input.  The board DTS reads the
+MT7916 EEPROM from `reservearea` (`mediatek,mtd-eeprom`), the EN7571 BOB
+from a `bob` nvmem cell, and all MACs from the unit's U-Boot `ethaddr`
+environment in `bootloader`.  One image therefore works on every
+GW040-NS; no private blob is needed to build.  See
 [`docs/wifi.md`](docs/wifi.md) and [`docs/pon.md`](docs/pon.md).
 
 The generic EN7523 NPU firmware (`en7523_npu_data.bin`,
@@ -85,27 +82,24 @@ cp scripts/feeds.conf owrt/feeds.conf
 ./scripts/build-firmware.sh owrt
 ```
 
-The device profile `vnpt_g040_ns` is selected automatically.  The build
-expects the two per-device blobs above to be present in
-`.g040ns-private/`.  To produce the Option B dual-slot kernel, SquashFS
-rootfs, combined sysupgrade and 16 MiB installer images, run:
+The device profile `vnpt_g040_ns` is selected automatically.  To produce
+the Option B dual-slot kernel, SquashFS rootfs, combined sysupgrade and
+16 MiB installer images, copy the Option B DTS pair into the tree and run:
 
 ```sh
-# copy openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab*.{dts,dtsi}
-# into owrt/target/linux/airoha/dts/ and set the unit's MACs + BOB CRC first
+cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab*.{dts,dtsi} \
+   owrt/target/linux/airoha/dts/
 ./scripts/build-ab-images.py owrt
 ```
 
-That step needs the per-device Option B DTS (with your unit's MACs and
-`airoha,bob-crc32c`) in the tree and the 225-byte BOB in
-`.g040ns-private/`.  See [`docs/building.md`](docs/building.md) for feeds,
+No per-unit values are edited.  See [`docs/building.md`](docs/building.md) for feeds,
 the NAND partition maps, and the Option B slot budgets (4.25 MiB kernel +
 8.25 MiB rootfs per slot, 84 MiB shared UBI).
 
 The GitHub Actions workflow in `.github/workflows/build.yml` runs the same
 flow and publishes the A/B images as a GitHub release on every push to
-`master`.  It reads the per-device blobs and MACs from repository
-secrets; see [`docs/ci.md`](docs/ci.md) for the secret names and setup.
+`master`.  It needs no per-device secrets; see [`docs/ci.md`](docs/ci.md)
+for the release layout and privacy notes.
 
 ## Flashing
 
@@ -127,10 +121,10 @@ Read [`docs/flashing.md`](docs/flashing.md) first.  In short:
 * [`docs/building.md`](docs/building.md) — pin, feeds, overlay, budgets
 * [`docs/flashing.md`](docs/flashing.md) — slots, sysupgrade, firstboot, recovery
 * [`docs/leds.md`](docs/leds.md) — front-panel LED contract
-* [`docs/wifi.md`](docs/wifi.md) — MT7916/MT7915 patches and private blobs
+* [`docs/wifi.md`](docs/wifi.md) — MT7916/MT7915 patches and runtime provisioning
 * [`docs/pon.md`](docs/pon.md) — xPON, QDMA, OMCI and optical safety
 * [`docs/services.md`](docs/services.md) — Tor guard, AdGuard Home, statistics
-* [`docs/ci.md`](docs/ci.md) — GitHub Actions build/release workflow and secrets
+* [`docs/ci.md`](docs/ci.md) — GitHub Actions build/release workflow and privacy
 
 ## License
 

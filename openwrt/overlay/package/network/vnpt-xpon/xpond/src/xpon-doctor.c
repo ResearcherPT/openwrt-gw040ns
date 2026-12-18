@@ -29,14 +29,12 @@
 #include "xpon_wan_client.h"
 
 #define DOCTOR_IDENTITY_PATH "/etc/xpond/identity"
-#define DOCTOR_BOB_PATH "/lib/firmware/airoha/g040ns-en7571-bob.bin"
 #define DOCTOR_WAN_SNAPSHOT "/var/run/xpon-wan/desired.snapshot"
 #define DOCTOR_MAX_RESULTS 160U
 #define DOCTOR_MAX_SERVICES 32U
 #define DOCTOR_MAX_SNAPSHOT 8192U
 #define DOCTOR_DETAIL_LEN 320U
 #define DOCTOR_ID_LEN 56U
-#define DOCTOR_BOB_SIZE 225
 
 enum doctor_stage {
 	DOCTOR_PREFLIGHT,
@@ -388,6 +386,58 @@ static void doctor_check_secure_file(struct doctor_report *report,
 	doctor_add(report, DOCTOR_PASS, id,
 		   "%s metadata is safe (root-owned, mode 0600%s)", path,
 		   expected_size >= 0 ? ", expected size" : "");
+}
+
+/* The BOB is provisioned at runtime from this unit's reservearea partition.
+ * There is no blob in the rootfs to inspect; the driver's exported BOB cell
+ * state is the authoritative evidence that it is available. */
+static void doctor_check_flash_calibration(struct doctor_report *report)
+{
+	const char *base = "/sys/bus/platform/devices";
+	DIR *directory = opendir(base);
+	struct dirent *entry;
+	char path[PATH_MAX], value[512];
+	bool found = false, bob_present = false;
+	FILE *file;
+
+	if (!directory) {
+		doctor_add(report, DOCTOR_FAIL, "calibration.source",
+			   "cannot open %s: %s", base, strerror(errno));
+		return;
+	}
+
+	while ((entry = readdir(directory))) {
+		char *field;
+
+		if (!strstr(entry->d_name, "pon-mac"))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s/state", base,
+			 entry->d_name);
+		file = fopen(path, "re");
+		if (!file)
+			continue;
+		if (fgets(value, sizeof(value), file)) {
+			field = strstr(value, "bob=");
+			if (field) {
+				found = true;
+				bob_present = field[4] == '1';
+			}
+		}
+		fclose(file);
+		if (found)
+			break;
+	}
+	closedir(directory);
+
+	if (!found)
+		doctor_add(report, DOCTOR_FAIL, "calibration.source",
+			   "airoha_xpon state sysfs is unavailable");
+	else if (!bob_present)
+		doctor_add(report, DOCTOR_FAIL, "calibration.source",
+			   "EN7571 BOB nvmem cell from reservearea is unavailable");
+	else
+		doctor_add(report, DOCTOR_PASS, "calibration.source",
+			   "EN7571 BOB loaded from this unit's reservearea");
 }
 
 static bool doctor_process_running(const char *wanted)
@@ -754,8 +804,7 @@ static void doctor_preflight(struct doctor_report *report,
 			   "airoha_xpon is loaded");
 	doctor_check_secure_file(report, "security.identity",
 		DOCTOR_IDENTITY_PATH, -1);
-	doctor_check_secure_file(report, "security.bob", DOCTOR_BOB_PATH,
-		DOCTOR_BOB_SIZE);
+	doctor_check_flash_calibration(report);
 	doctor_check_basic_netdev(report, "omci");
 	doctor_check_basic_netdev(report, "pon");
 	if (doctor_interrupt_registered("airoha-xpon-phy"))

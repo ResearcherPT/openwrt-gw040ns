@@ -22,7 +22,7 @@ index 7df19bd..7337527 100644
 +
 +  # GPON core (clean-room) + interactive provisioning/persistence.
 +  DEVICE_PACKAGES += airoha-en7523-npu-firmware kmod-airoha-xpon \
-+                     airoha-xpon-calibration xpond xpon-wan xpon-config \
++                     xpond xpon-wan xpon-config \
 +                     ppp ppp-mod-pppoe
 +
 +  # WiFi (MT7916 + MT7915 HIF2): WPA3-capable auth, regdb (country VN), tools.

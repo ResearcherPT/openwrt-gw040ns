@@ -22,10 +22,28 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 
-			partition@0 {
+			bootloader: partition@0 {
 				label = "bootloader";
 				reg = <0x00000000 0x00080000>;	/* 512 KiB */
 				read-only;
+
+				/*
+				 * Vendor U-Boot keeps its 16 KiB environment at
+				 * 0x7c000 inside this partition.  The layout's reg
+				 * tells the nvmem u-boot-env driver where to read;
+				 * ethaddr[0] is the base LAN MAC and each further
+				 * index increments it by one.
+				 */
+				nvmem-layout {
+					compatible = "u-boot,env";
+					/* Board-specific: env lives at 0x7c000 in bootloader. */
+					u-boot,env-offset = <0x7c000>;
+					env-size = <0x4000>;
+
+					ethaddr: ethaddr {
+						#nvmem-cell-cells = <1>;
+					};
+				};
 			};
 
 			partition@80000 {
@@ -49,10 +67,26 @@
 				reg = <0x06cc0000 0x00100000>;	/* 1 MiB xpon-config-store */
 			};
 
-			partition@6dc0000 {
+			reservearea: partition@6dc0000 {
 				label = "reservearea";
 				reg = <0x06dc0000 0x00240000>;	/* 2.25 MiB factory calibration */
 				read-only;
+
+				/*
+				 * Runtime provisioning only: the MT7916 calibration
+				 * is at 0x4c000 (consumed via mediatek,mtd-eeprom)
+				 * and the EN7571 BOSA calibration matrix at 0x140477.
+				 * Neither blob is built into or shipped in the image.
+				 */
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					bob: bob@140477 {
+						reg = <0x140477 225>;
+					};
+				};
 			};
 		};
 	};

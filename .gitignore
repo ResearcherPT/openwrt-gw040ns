@@ -24,7 +24,8 @@ __pycache__/
 *.tar.zst
 
 # Generic EN7523 NPU firmware is the same for every GW040-NS and ships with
-# the board overlay.  The per-device BOB and MT7916 EEPROM stay private.
+# the board overlay.  Per-device BOB/EEPROM dumps stay private and are never
+# build inputs; the target reads its own flash at runtime.
 !openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files/en7523_npu_data.bin
 !openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files/en7523_npu_rv32.bin
 

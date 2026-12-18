@@ -1,0 +1,50 @@
+From: VNPT GW040-NS clean-room bring-up <noreply@localhost>
+Subject: [PATCH] nvmem: u-boot-env: allow a board-specific environment offset
+
+The GW040-NS stores the 16 KiB U-Boot environment at 0x7c000 inside the
+512 KiB read-only bootloader MTD partition.  The nvmem u-boot-env layout
+always reads from offset 0, so it would validate the wrong CRC and export
+garbage cells.  Let a layout node supply u-boot,env-offset; all parsing
+(including cell offsets) remains relative to the environment block.
+
+Other layouts without that property keep the existing behaviour.
+
+---
+--- a/drivers/nvmem/layouts/u-boot-env.c
++++ b/drivers/nvmem/layouts/u-boot-env.c
+@@ -99,12 +99,26 @@
+ 	uint32_t crc32;
+ 	uint32_t calc;
+ 	uint8_t *buf;
++	u32 env_offset = 0;
+ 	u32 env_size;
+ 	int bytes;
+ 	int err;
+ 
+ 	dev_size = device_property_read_u32(dev, "env-size", &env_size) ?
+ 		nvmem_dev_size(nvmem) : (size_t)env_size;
++
++	/* Some boards keep the environment at a sub-offset of a larger NVMEM
++	 * region (e.g. inside the vendor bootloader MTD partition).  The DT
++	 * layout describes that offset; nvmem_device_read() takes it into
++	 * account so the CRC and cell offsets stay relative to the env block.
++	 */
++	device_property_read_u32(dev, "u-boot,env-offset", &env_offset);
++	if (env_offset > nvmem_dev_size(nvmem) ||
++	    dev_size > nvmem_dev_size(nvmem) - env_offset) {
++		dev_err(dev, "Environment offset/size exceeds NVMEM device\n");
++		err = -EINVAL;
++		goto err_out;
++	}
+ 
+ 	buf = kzalloc(dev_size, GFP_KERNEL);
+ 	if (!buf) {
+@@ -112,7 +126,7 @@
+ 		goto err_out;
+ 	}
+ 
+-	bytes = nvmem_device_read(nvmem, 0, dev_size, buf);
++	bytes = nvmem_device_read(nvmem, env_offset, dev_size, buf);
+ 	if (bytes < 0) {
+ 		err = bytes;
+ 		goto err_kfree;

@@ -18,10 +18,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
-      G040NS_BOB_B64: ${{ secrets.G040NS_BOB_B64 }}
-      G040NS_EEPROM_B64: ${{ secrets.G040NS_EEPROM_B64 }}
-      G040NS_MAC_GDM1: ${{ secrets.G040NS_MAC_GDM1 }}
-      G040NS_MAC_GDM2: ${{ secrets.G040NS_MAC_GDM2 }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check out board support repository
@@ -35,36 +31,6 @@ jobs:
             /usr/local/share/boost /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
           df -h
-
-      - name: Validate per-device secrets
-        run: |
-          set -euo pipefail
-          die() { echo "::error::$*"; exit 1; }
-          mkdir -p .g040ns-private
-          chmod 700 .g040ns-private
-
-          decode() {
-            local var="$1" out="$2" val
-            val="${!var:-}"
-            [ -n "$val" ] || die "Missing repository secret ${var}. Configure the secrets listed in docs/ci.md."
-            printf '%s' "$val" | base64 -d > "$out" || die "Secret ${var} is not valid base64."
-            chmod 600 "$out"
-          }
-
-          decode G040NS_BOB_B64 .g040ns-private/g040ns-en7571-bob.bin
-          decode G040NS_EEPROM_B64 .g040ns-private/en7523-vnpt-g040-ns-mt7916-eeprom.bin
-
-          [ "$(stat -c%s .g040ns-private/g040ns-en7571-bob.bin)" -eq 225 ] \
-            || die "G040NS_BOB_B64 must decode to exactly 225 bytes."
-          [ "$(stat -c%s .g040ns-private/en7523-vnpt-g040-ns-mt7916-eeprom.bin)" -eq 4096 ] \
-            || die "G040NS_EEPROM_B64 must decode to exactly 4096 bytes."
-
-          for var in G040NS_MAC_GDM1 G040NS_MAC_GDM2; do
-            val="${!var:-}"
-            [ -n "$val" ] || die "Missing repository secret ${var}. Configure the secrets listed in docs/ci.md."
-            [[ "$val" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] \
-              || die "${var} must be a MAC address like aa:bb:cc:dd:ee:ff."
-          done
 
       - name: Install build dependencies
         run: |
@@ -107,10 +73,7 @@ jobs:
           restore-keys: |
             owrt-${{ hashFiles('scripts/pin.env', 'scripts/feeds.conf') }}-
 
-      - name: Apply board overlay and per-device values
-        env:
-          G040NS_MAC_GDM1: ${{ secrets.G040NS_MAC_GDM1 }}
-          G040NS_MAC_GDM2: ${{ secrets.G040NS_MAC_GDM2 }}
+      - name: Apply board overlay
         run: |
           set -euo pipefail
           ./scripts/apply-overlay.sh owrt
@@ -118,58 +81,11 @@ jobs:
             owrt/target/linux/airoha/dts/
           cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab.dts \
             owrt/target/linux/airoha/dts/
-          python3 - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          def crc32c(data: bytes) -> int:
-              crc = 0xFFFFFFFF
-              for b in data:
-                  crc ^= b
-                  for _ in range(8):
-                      crc = (crc >> 1) ^ 0x82F63B78 if (crc & 1) else (crc >> 1)
-              return crc ^ 0xFFFFFFFF
-
-          bob = Path(".g040ns-private/g040ns-en7571-bob.bin").read_bytes()
-          assert len(bob) == 225
-          crc = crc32c(bob)
-
-          def to_dts_bytes(mac: str) -> str:
-              return "[" + " ".join(mac.lower().split(":")) + "]"
-
-          mac1 = to_dts_bytes(os.environ["G040NS_MAC_GDM1"])
-          mac2 = to_dts_bytes(os.environ["G040NS_MAC_GDM2"])
-
-          for rel in (
-              "target/linux/airoha/dts/en7523-vnpt-g040-ns.dts",
-              "target/linux/airoha/dts/en7523-vnpt-g040-ns-ab.dts",
-          ):
-              path = Path("owrt") / rel
-              text = path.read_text(encoding="utf-8")
-              if "[02 00 00 00 00 01]" in text:
-                  text = text.replace("[02 00 00 00 00 01]", mac1)
-              if "[02 00 00 00 00 02]" in text:
-                  text = text.replace("[02 00 00 00 00 02]", mac2)
-              text, n = re.subn(
-                  r"(airoha,bob-crc32c\s*=\s*<)0x[0-9a-fA-F]+(>;)",
-                  rf"\g<1>0x{crc:08x}\g<2>",
-                  text,
-              )
-              if n != 1:
-                  raise SystemExit(f"{path}: expected exactly one airoha,bob-crc32c property, got {n}")
-              if "[02 00 00 00 00 0" in text or "airoha,bob-crc32c = <0x00000000>" in text:
-                  raise SystemExit(f"{path}: placeholder MAC or BOB CRC still present")
-              path.write_text(text, encoding="utf-8")
-          Path("owrt/.config").write_text(
-              "CONFIG_TARGET_airoha=y\n"
-              "CONFIG_TARGET_airoha_en7523=y\n"
-              "CONFIG_TARGET_airoha_en7523_DEVICE_vnpt_g040_ns=y\n"
-              "CONFIG_CCACHE=y\n",
-              encoding="utf-8",
-          )
-          print("Patched per-device DTS values (BOB CRC32C matches the decoded BOB)")
-          PY
+          printf '%s\n' \
+            CONFIG_TARGET_airoha=y \
+            CONFIG_TARGET_airoha_en7523=y \
+            CONFIG_TARGET_airoha_en7523_DEVICE_vnpt_g040_ns=y \
+            CONFIG_CCACHE=y > owrt/.config
 
       - name: Build firmware
         run: |

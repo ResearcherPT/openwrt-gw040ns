@@ -14,7 +14,7 @@
 #                                         mt76 patches, base-files, xPON packages)
 #   3. verifies the kernel/userspace UAPI headers are identical
 #   4. verifies the generic NPU firmware files travel with the overlay
-#   5. stages the per-device BOB/EEPROM blobs from .g040ns-private/
+#   5. verifies that no per-device BOB/EEPROM blobs are required
 #
 # It does not fetch feeds, configure, or build.  See docs/building.md.
 
@@ -77,34 +77,10 @@ cmp -s \
     || die "kernel/userspace airoha_xpon_uapi.h differ"
 echo "[+] UAPI headers match"
 
-PRIV="$ROOT/.g040ns-private"
-missing=0
-for f in g040ns-en7571-bob.bin \
-         en7523-vnpt-g040-ns-mt7916-eeprom.bin; do
-    [ -f "$PRIV/$f" ] || { echo "missing private asset: $PRIV/$f" >&2; missing=1; }
-done
-if [ "$missing" -ne 0 ]; then
-    cat >&2 <<'EOF'
-error: per-device blobs are required to compile this board:
-  - g040ns-en7571-bob.bin                   EN7571 BOSA calibration (225 B)
-  - en7523-vnpt-g040-ns-mt7916-eeprom.bin   MT7916 EEPROM (4 KiB)
-The generic EN7523 NPU firmware is shipped with the overlay package.
-The per-device blobs are intentionally not in git.  See docs/wifi.md and docs/pon.md.
-EOF
-    exit 1
-fi
-
-install -d -m 700 "$TREE/.g040ns-private"
-install -m 600 "$PRIV/g040ns-en7571-bob.bin" \
-    "$TREE/.g040ns-private/g040ns-en7571-bob.bin"
-install -d "$TREE/target/linux/airoha/dts"
-install -m 600 "$PRIV/en7523-vnpt-g040-ns-mt7916-eeprom.bin" \
-    "$TREE/target/linux/airoha/dts/en7523-vnpt-g040-ns-mt7916-eeprom.bin"
-echo "[+] private per-device assets staged (0600)"
-
-exclude="$TREE/.git/info/exclude"
-if ! grep -qxF '/.g040ns-private/' "$exclude" 2>/dev/null; then
-    echo '/.g040ns-private/' >> "$exclude"
+# Universal builds derive BOB, MT7916 EEPROM and MACs from the target's own
+# bootloader/reservearea partitions at runtime.  No private blob is staged.
+if [ -e "$ROOT/.g040ns-private" ] || [ -e "$TREE/.g040ns-private" ]; then
+    echo "warning: private asset directory present but not used by this build" >&2
 fi
 
 echo

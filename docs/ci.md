@@ -6,10 +6,7 @@ Option B images as a GitHub release.
 
 ## What the workflow does
 
-1. Decodes the two per-device blobs (BOB and EEPROM) from repository
-   secrets into `.g040ns-private/` (never committed, never uploaded as a
-   source asset).
-2. Fetches the pinned OpenWrt commit from the GitHub mirror in
+1. Fetches the pinned OpenWrt commit from the GitHub mirror in
    `scripts/pin.env`:
 
    ```
@@ -22,13 +19,15 @@ Option B images as a GitHub release.
    <sha>`.  Set a repository variable `OPENWRT_MIRROR` to override the
    mirror if needed.
 
-3. Applies `openwrt/patches/` and `openwrt/overlay/` with
+2. Applies `openwrt/patches/` and `openwrt/overlay/` with
    `scripts/apply-overlay.sh` (including the committed generic NPU
-   firmware), copies the Option B DTS pair into the tree, replaces the
-   placeholder MACs from secrets, and computes/inserts `airoha,bob-crc32c`
-   from the decoded BOB.
-4. Runs `scripts/build-firmware.sh` and `scripts/build-ab-images.py`.
-5. Creates a release tagged `build-<12-char commit hash>`:
+   firmware), copies the Option B DTS pair into the tree and writes the
+   small build tree `.config`.
+
+3. Runs `scripts/build-firmware.sh` and `scripts/build-ab-images.py`.
+   **No per-device secret is required.**
+
+4. Creates a release tagged `build-<12-char commit hash>`:
    * **title**: the commit subject;
    * **body**: the commit name plus the changelog from the previous
      release's commit to the new commit (`old_sha -> new_sha`), listing
@@ -40,43 +39,30 @@ Option B images as a GitHub release.
 Re-running the workflow for the same commit updates the existing release
 and overwrites its assets.  Pushing a new commit creates the next release.
 
-## Required repository secrets
+## Per-device data
 
-Add these under **Settings -> Secrets and variables -> Actions -> New
-repository secret**.  They are read only by the workflow and are not
-printed in logs.
+There are no repository secrets.  BOB, MT7916 EEPROM and all MAC addresses
+are read from the **target unit's own** `bootloader` and `reservearea`
+partitions at runtime:
 
-| Secret | Format | Content |
+| Data | Source | DT binding |
 |---|---|---|
-| `G040NS_BOB_B64` | base64 | 225-byte EN7571 BOSA calibration (`g040ns-en7571-bob.bin`) |
-| `G040NS_EEPROM_B64` | base64 | 4 KiB MT7916 EEPROM (`en7523-vnpt-g040-ns-mt7916-eeprom.bin`) |
-| `G040NS_MAC_GDM1` | text | unit's GDM1 MAC, e.g. `aa:bb:cc:dd:ee:ff` |
-| `G040NS_MAC_GDM2` | text | unit's GDM2 MAC, e.g. `aa:bb:cc:dd:ee:ff` |
+| GDM1 / GDM2 MAC | U-Boot `ethaddr` at `0x7c000` in `bootloader` | `nvmem-cells = <&ethaddr 0>` / `<&ethaddr 1>` |
+| MT7916 2.4/5 GHz MAC | same `ethaddr`, indexes 2 and 3 | `band@0` / `band@1` cells |
+| MT7916 EEPROM | `reservearea` offset `0x4c000` | `mediatek,mtd-eeprom = <&reservearea 0x4c000>` |
+| EN7571 BOB (225 B) | `reservearea` offset `0x140477` | `nvmem-cells = <&bob>` on `&xpon` |
 
 The generic EN7523 NPU firmware (`en7523_npu_data.bin`,
 `en7523_npu_rv32.bin`) is the same for every GW040-NS and is committed
 under
-`openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files/`, so
-it needs no secret.
-
-The workflow derives the BOB CRC32C itself, so no separate CRC secret is
-needed.  If any secret is missing or malformed, the workflow fails in the
-**Validate per-device secrets** step before fetching or building.
-
-Generate the base64 values locally without pasting them into chat, logs,
-or committed files:
-
-```sh
-base64 -w0 .g040ns-private/g040ns-en7571-bob.bin
-base64 -w0 .g040ns-private/en7523-vnpt-g040-ns-mt7916-eeprom.bin
-```
+`openwrt/overlay/package/firmware/airoha-en7523-npu-firmware/files/`.
 
 ## Privacy note
 
-Release assets contain the unit's BOB, EEPROM-derived images and MAC
-addresses embedded in the firmware.  Keep the GitHub repository **private**
-while those per-device secrets are configured and used; making it public
-would publish the unit's calibration material in the release assets.
+Release assets are built from public source only.  They contain no BOB,
+no EEPROM and no per-unit MAC value.  Keep the repository private until
+the public-release/privacy design has been reviewed; this is a policy
+decision independent of the build inputs.
 
 ## Build environment
 

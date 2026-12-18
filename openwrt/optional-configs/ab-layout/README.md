@@ -39,22 +39,20 @@ The default overlay keeps `en7523-vnpt-g040-ns.dts` and
 (16 MiB `kernel`, 92 MiB `ubi`, 1 MiB `xpon-cfg`).  The installed system
 uses the dual-slot map above.
 
-To build the dual-slot images, copy the variant into the tree, set the
-unit's real MACs and `airoha,bob-crc32c` in the copied DTS, and run the
-builder after `scripts/build-firmware.sh`:
+To build the dual-slot images, copy the variant into the tree and run the
+builder after `scripts/build-firmware.sh`.  No per-device value is edited:
+MACs, EEPROM and BOB are read from the target at runtime.
 
 ```sh
 cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab-nand.dtsi \
    owrt/target/linux/airoha/dts/
 cp openwrt/optional-configs/ab-layout/en7523-vnpt-g040-ns-ab.dts \
    owrt/target/linux/airoha/dts/
-# edit owrt/target/linux/airoha/dts/en7523-vnpt-g040-ns-ab.dts
 ./scripts/build-ab-images.py owrt
 ```
 
 The builder compiles the DTB, extracts the pure kernel FIT from the tree's
-combined sysupgrade, repacks the SquashFS with `rootfs-files/` plus your
-225-byte BOB from `.g040ns-private/g040ns-en7571-bob.bin`, and writes the
+combined sysupgrade, repacks the SquashFS with `rootfs-files/`, and writes the
 kernel, rootfs, combined sysupgrade and 16 MiB installer images into
 `dist/ab/`.  It enforces the per-slot budgets (`0x440000` kernel and
 `0x840000` rootfs).
