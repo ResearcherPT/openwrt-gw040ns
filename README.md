@@ -98,7 +98,7 @@ the NAND partition maps, and the Option B slot budgets (4.25 MiB kernel +
 
 The GitHub Actions workflow in `.github/workflows/build.yml` runs the same
 flow and publishes the A/B images as a GitHub release on every push to
-`master`.  It needs no per-device secrets; see [`docs/ci.md`](docs/ci.md)
+`universal-build`.  It needs no per-device secrets; see [`docs/ci.md`](docs/ci.md)
 for the release layout and privacy notes.
 
 ## Flashing

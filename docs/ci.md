@@ -1,7 +1,7 @@
 # GitHub Actions build and release
 
 `.github/workflows/build.yml` builds the board support on every push to
-`master` (and on manual `workflow_dispatch`) and publishes the resulting
+`universal-build` (and on manual `workflow_dispatch`) and publishes the resulting
 Option B images as a GitHub release.
 
 ## What the workflow does

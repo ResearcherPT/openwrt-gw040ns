@@ -2,7 +2,7 @@ name: Release firmware
 
 on:
   push:
-    branches: [master]
+    branches: [universal-build]
   workflow_dispatch:
 
 permissions:
