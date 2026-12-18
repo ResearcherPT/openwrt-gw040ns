@@ -62,9 +62,10 @@ under
 ## Privacy note
 
 Release assets are built from public source only.  They contain no BOB,
-no EEPROM and no per-unit MAC value.  Keep the repository private until
-the public-release/privacy design has been reviewed; this is a policy
-decision independent of the build inputs.
+no EEPROM and no per-unit MAC value.  The repository can therefore be
+public: no per-device calibration or identity material is a build input
+or a release asset.  Keep private dumps, credentials and per-unit data
+outside the repository regardless.
 
 ## Build environment
 

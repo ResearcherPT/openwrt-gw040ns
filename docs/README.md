@@ -7,10 +7,10 @@
 | [`building.md`](building.md) | pinned revisions, feeds, applying the overlay, build, slot budgets |
 | [`flashing.md`](flashing.md) | partition maps, sysupgrade, `firstboot`, stock recovery |
 | [`leds.md`](leds.md) | front-panel LED mapping and triggers |
-| [`wifi.md`](wifi.md) | MT7916/MT7915, mt76 LED patches, private EEPROM/BOB |
+| [`wifi.md`](wifi.md) | MT7916/MT7915, mt76 LED patches, runtime EEPROM/MAC provisioning |
 | [`pon.md`](pon.md) | clean-room xPON stack, QDMA endpoint, OMCI, optical safety |
 | [`services.md`](services.md) | Tor guard, AdGuard Home port 53, dnsmasq 5354, statistics |
-| [`ci.md`](ci.md) | GitHub Actions build/release workflow and required secrets |
+| [`ci.md`](ci.md) | GitHub Actions build/release workflow and privacy notes |
 
 ## Conventions used in this repository
 
