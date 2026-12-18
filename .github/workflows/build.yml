@@ -19,8 +19,8 @@ jobs:
     timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
-      BUILD_USERNAME: ${{ vars.BUILD_USERNAME || "builder" }}
-      BUILD_HOSTNAME: ${{ vars.BUILD_HOSTNAME || "buildhost" }}
+      BUILD_USERNAME: ${{ vars.BUILD_USERNAME || 'builder' }}
+      BUILD_HOSTNAME: ${{ vars.BUILD_HOSTNAME || 'buildhost' }}
     steps:
       - name: Check out board support repository
         uses: actions/checkout@v4
