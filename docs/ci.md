@@ -10,14 +10,16 @@ Option B images as a GitHub release.
    `scripts/pin.env`:
 
    ```
-   OPENWRT_MIRROR=https://github.com/Sirherobrine23/openwrt.git
+   OPENWRT_MIRROR=https://github.com/ResearcherPT/openwrt-airoha-gw040ns.git
    OPENWRT_COMMIT=3608baec563527029f5ee51d4034b2cb38725f15
    ```
 
    The original `sirherobrine23.com.br` branch no longer advertises this
-   SHA; the GitHub mirror still serves it via `git fetch --depth 1 origin
-   <sha>`.  Set a repository variable `OPENWRT_MIRROR` to override the
-   mirror if needed.
+   SHA, and the third-party GitHub mirror only has it as an unreachable
+   commit.  Our own `openwrt-airoha-gw040ns` repo keeps the full history
+   on branch `pinned-3608bae`, whose tip is exactly this SHA, so
+   `git fetch --depth 1 origin <sha>` stays reproducible.  Set a repository
+   variable `OPENWRT_MIRROR` to override it if needed.
 
 2. Applies `openwrt/patches/` and `openwrt/overlay/` with
    `scripts/apply-overlay.sh` (including the committed generic NPU

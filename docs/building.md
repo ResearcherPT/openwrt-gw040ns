@@ -13,7 +13,7 @@
 `scripts/pin.env` records the revision this overlay is developed against:
 
 ```
-OPENWRT_MIRROR=https://github.com/Sirherobrine23/openwrt.git
+OPENWRT_MIRROR=https://github.com/ResearcherPT/openwrt-airoha-gw040ns.git
 OPENWRT_COMMIT=3608baec563527029f5ee51d4034b2cb38725f15   # 2026-07-11, kernel 6.18
 ```
 
