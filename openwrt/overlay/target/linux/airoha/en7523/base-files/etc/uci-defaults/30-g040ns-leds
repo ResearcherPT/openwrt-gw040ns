@@ -14,6 +14,10 @@
 
 while uci -q delete system.@led[0]; do :; done
 
+# 01 power: on once userspace owns the LED (stock contract).  The boot-progress
+# helper starts very early (S11), sets the blink itself, and restores default-on
+# when both radios are initialized.  Keeping the UCI trigger at default-on
+# means the later generic led script (S96) cannot re-arm a blink after ready.
 add_led() {
 	local name="$1"
 	local sysfs="$2"
@@ -30,7 +34,6 @@ add_led() {
 	[ -n "$mode" ] && uci set "system.$section.mode=$mode"
 }
 
-# 01 power: on once userspace owns the LED.
 add_led power green:power default-on
 
 # 01 PON: solid while the ONU is registered (OMCI control channel up).

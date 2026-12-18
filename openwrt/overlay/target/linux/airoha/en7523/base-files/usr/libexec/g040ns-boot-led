@@ -1,0 +1,82 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# GW040-NS boot-progress LED — fast "radio init" mode.
+#
+# The power LED blinks from early userspace until both MT7915 radios are
+# initialized (wiphy + mt76 LED classdevs present).  That is the sole ready
+# condition: no services, no LAN bridge, no hostapd AP-ENABLED, no 5 GHz
+# DFS/CAC, no WAN/4H, and no PON.  Those all finish later (~90 s / ~158 s), so
+# this indicator is deliberately optimistic about full network usability.
+#
+# Trigger/brightness are restored to default-on on stop, so this never fights
+# the stock "led-running" contract or sysupgrade/failsafe LED handling.
+
+set -u
+
+POWER_LED=/sys/class/leds/green:power
+DELAY_ON=200
+DELAY_OFF=200
+
+active_trigger() {
+	tr ' ' '\n' < "$POWER_LED/trigger" 2>/dev/null |
+		sed -n 's/^\[\(.*\)\]$/\1/p'
+}
+
+write_if_changed() {
+	[ -e "$1" ] || return 0
+	[ "$(cat "$1" 2>/dev/null)" = "$2" ] || printf '%s\n' "$2" > "$1" 2>/dev/null
+}
+
+set_blink() {
+	[ "$(active_trigger)" = "timer" ] || echo timer > "$POWER_LED/trigger" 2>/dev/null
+	write_if_changed "$POWER_LED/delay_on" "$DELAY_ON"
+	write_if_changed "$POWER_LED/delay_off" "$DELAY_OFF"
+}
+
+set_solid() {
+	[ "$(active_trigger)" = "default-on" ] || echo default-on > "$POWER_LED/trigger" 2>/dev/null
+	write_if_changed "$POWER_LED/brightness" 1
+}
+
+radio_ready() {
+	# wiphy appears when the MT7915 firmware is loaded; the mt76 LED
+	# classdev confirms the driver finished registering both radios.
+	[ -d /sys/class/ieee80211/phy0 ] && [ -d /sys/class/ieee80211/phy1 ] || return 1
+	[ -d /sys/class/leds/mt76-phy0 ] && [ -d /sys/class/leds/mt76-phy1 ] || return 1
+	return 0
+}
+
+ready() {
+	# Fast mode: only the radios themselves.  Do not wait for services, LAN,
+	# hostapd AP-ENABLED, 5 GHz DFS/CAC, WAN/4H, or PON.
+	radio_ready
+}
+
+started=$(date +%s)
+stable=0
+
+trap 'set_solid; exit 0' TERM INT
+
+set_blink
+
+while :; do
+	if ready; then
+		stable=$((stable + 1))
+		if [ "$stable" -ge 2 ]; then
+			set_solid
+			u=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+			logger -t g040ns-boot-led "ready after $(( $(date +%s) - started ))s (uptime ${u}s)"
+			# Stay alive so procd does not respawn us and re-arm the blink.
+			# Background sleep + wait lets TERM interrupt immediately.
+			while :; do
+				sleep 3600 &
+				wait $!
+			done
+		fi
+	else
+		stable=0
+		set_blink
+	fi
+	sleep 1
+done

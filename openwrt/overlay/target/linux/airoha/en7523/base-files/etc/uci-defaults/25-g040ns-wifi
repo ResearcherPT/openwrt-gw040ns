@@ -35,7 +35,17 @@ for dev in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-device$/
 	uci -q set "wireless.$dev.disabled=0"
 	case "$(uci -q get "wireless.$dev.band")" in
 		2g) uci -q set "wireless.$dev.htmode=HE40" ;;
-		5g) uci -q set "wireless.$dev.htmode=HE80" ;;
+		5g)
+			uci -q set "wireless.$dev.htmode=HE80"
+			# First-boot default only: 116 is the start of the 80 MHz
+			# channel block 116-128.  Leave an explicitly chosen channel
+			# alone; users can pick another one later in LuCI at
+			# Network -> Wireless -> 5 GHz radio -> AP -> Edit.
+			ch=$(uci -q get "wireless.$dev.channel" 2>/dev/null)
+			case "${ch:-}" in
+				''|0|auto) uci -q set "wireless.$dev.channel=116" ;;
+			esac
+			;;
 	esac
 done
 

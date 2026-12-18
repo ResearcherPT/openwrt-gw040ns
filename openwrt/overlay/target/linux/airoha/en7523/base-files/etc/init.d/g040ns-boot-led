@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# GW040-NS power LED boot-progress service.
+# Starts very early (S11) so the LED blinks from ~userspace init, long before
+# the late S96 LED pass.  UCI keeps the power LED at default-on, so the generic
+# LED script cannot re-arm the blink after this helper has declared readiness.
+
+START=11
+STOP=11
+
+USE_PROCD=1
+PROG=/usr/libexec/g040ns-boot-led
+
+start_service() {
+	procd_open_instance
+	procd_set_param command "$PROG"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+stop_service() {
+	echo default-on > /sys/class/leds/green:power/trigger 2>/dev/null || true
+}
