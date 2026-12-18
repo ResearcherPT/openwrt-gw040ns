@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
+      BUILD_USERNAME: ${{ vars.BUILD_USERNAME || "builder" }}
+      BUILD_HOSTNAME: ${{ vars.BUILD_HOSTNAME || "buildhost" }}
     steps:
       - name: Check out board support repository
         uses: actions/checkout@v4
@@ -90,6 +92,7 @@ jobs:
       - name: Build firmware
         run: |
           set -euo pipefail
+          echo "Building kernel with name ${BUILD_USERNAME}@${BUILD_HOSTNAME} ..."
           ./scripts/build-firmware.sh owrt
           ./scripts/build-ab-images.py owrt --out dist/ab
           (

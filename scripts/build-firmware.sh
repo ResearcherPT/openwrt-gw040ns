@@ -28,6 +28,8 @@ grep -q "vnpt_g040_ns" target/linux/airoha/image/en7523.mk 2>/dev/null \
 
 if [ ! -f .config ]; then
     cat > .config <<EOF
+CONFIG_KERNEL_BUILD_USER="${BUILD_USERNAME}"
+CONFIG_KERNEL_BUILD_DOMAIN="${BUILD_HOSTNAME}"
 CONFIG_TARGET_${TARGET}=y
 CONFIG_TARGET_${TARGET}_${SUBTARGET}=y
 CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE_PROFILE}=y
