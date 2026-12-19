@@ -1,4 +1,13 @@
-# g040ns-openwrt
+# openwrt-g040ns
+
+> [!CAUTION]
+> ### NEARLY STABLE BUILD, DO NOT USE FOR LONG-TIME REPLACEMENT, FOR NOW.<br>
+> **We still have so much thing to implement, for example: xPON or GPON aswell.<br>
+> Updates gotta pushed more often to fix new found bugs and some enhancements...<br>
+> So if you really want to update daily while using our stuff, feel free to use.<br>
+> <br>
+> Thanks for reading.<br>
+> \<BussyBakks, aka Fkrystal or Krusion\>**
 
 OpenWrt board support for the **VNPT iGate GW040-NS** GPON ONU
 (Airoha **EN7523**, 2x Cortex-A53, 512 MB RAM, 128 MiB SPI-NAND,
