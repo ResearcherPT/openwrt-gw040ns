@@ -1,4 +1,4 @@
-# openwrt-g040ns
+# openwrt-gw040ns
 
 > [!CAUTION]
 > ### NEARLY STABLE BUILD, DO NOT USE FOR LONG-TIME REPLACEMENT, FOR NOW.<br>
