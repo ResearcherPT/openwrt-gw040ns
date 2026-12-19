@@ -54,7 +54,7 @@ jobs:
           # shellcheck source=scripts/pin.env
           . ./scripts/pin.env
           git init owrt
-          git -C owrt remote add origin "${OPENWRT_MIRROR:-https://github.com/ResearcherPT/openwrt-airoha-gw040ns.git}"
+          git -C owrt remote add origin "${OPENWRT_MIRROR:-https://github.com/ResearcherPT/openwrt-airoha-3608bae.git}"
           git -C owrt fetch --depth 1 origin "$OPENWRT_COMMIT"
           git -C owrt checkout FETCH_HEAD
           test "$(git -C owrt rev-parse HEAD)" = "$OPENWRT_COMMIT"
