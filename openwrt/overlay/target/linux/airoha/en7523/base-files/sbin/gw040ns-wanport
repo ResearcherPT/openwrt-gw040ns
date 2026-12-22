@@ -1,0 +1,80 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Toggle physical LAN1 (DSA port 'lan1') between br-lan and WAN2 (DHCP or PPPoE, optional VLAN)
+
+usage() {
+	cat <<EOF
+Usage:
+  $0 wan [vlan_id]
+  $0 pppoe <username> <password> [vlan_id]
+  $0 lan
+  $0 status
+EOF
+}
+
+set_wan_device() {
+	vlan_id="$1"
+	if [ -n "$vlan_id" ]; then
+		echo "lan1.${vlan_id}"
+	else
+		echo "lan1"
+	fi
+}
+
+case "$1" in
+  wan)
+    wan_dev="$(set_wan_device "$2")"
+    uci -q del_list network.@device[0].ports='lan1'
+    uci set network.wan2=interface
+    uci set network.wan2.device="$wan_dev"
+    uci set network.wan2.proto='dhcp'
+    uci set network.wan2.metric='20'
+    uci -q delete network.wan2.username
+    uci -q delete network.wan2.password
+    uci -q add_list firewall.@zone[1].network='wan2'
+    uci commit network
+    uci commit firewall
+    /etc/init.d/network reload
+    echo "[+] ${wan_dev} switched to WAN2 (DHCP)"
+    ;;
+  pppoe)
+    if [ -z "$2" ] || [ -z "$3" ]; then
+      usage
+      exit 1
+    fi
+    wan_dev="$(set_wan_device "$4")"
+    uci -q del_list network.@device[0].ports='lan1'
+    uci set network.wan2=interface
+    uci set network.wan2.device="$wan_dev"
+    uci set network.wan2.proto='pppoe'
+    uci set network.wan2.username="$2"
+    uci set network.wan2.password="$3"
+    uci set network.wan2.ipv6='auto'
+    uci set network.wan2.metric='10'
+    uci -q add_list firewall.@zone[1].network='wan2'
+    uci commit network
+    uci commit firewall
+    /etc/init.d/network reload
+    echo "[+] ${wan_dev} switched to WAN2 (PPPoE)"
+    ;;
+  lan)
+    uci -q delete network.wan2
+    uci -q del_list firewall.@zone[1].network='wan2'
+    uci -q add_list network.@device[0].ports='lan1'
+    uci commit network
+    uci commit firewall
+    /etc/init.d/network reload
+    echo "[+] lan1 restored to br-lan"
+    ;;
+  status)
+    if uci -q get network.wan2 >/dev/null; then
+      echo "Mode: WAN2 ($(uci -q get network.wan2.proto)) on $(uci -q get network.wan2.device)"
+    else
+      echo "Mode: LAN (lan1 in br-lan)"
+    fi
+    ;;
+  *)
+    usage
+    exit 1
+    ;;
+esac

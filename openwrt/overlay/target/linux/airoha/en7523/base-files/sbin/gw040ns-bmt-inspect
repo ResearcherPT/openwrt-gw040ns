@@ -1,0 +1,498 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+// 100% READ-ONLY fail-closed diagnostic tool for VNPT iGate GW040-NS (R7 / R8).
+// Inspects:
+//   1. Read-only SHA-256 checksums of bootloader (512 KiB), romfile (256 KiB),
+//      reservearea (first 2 MiB), and bootflag (128 KiB) for offline stock dump comparison.
+//   2. Factory calibration headers in read-only "reservearea"
+//      (MT7916 EEPROM @ +0x04c000, EN7571 BoB @ +0x140477).
+//   3. Current bootflag byte in "bootflag" (+0x0).
+//   4. EcoNet/Airoha BMT ("BMT") & BBT ("RAWB") tables inside read-only "bmt_pool"
+//      with strict stock U-Boot header/bounds/checksum verification across all 128/128 blocks.
+// NEVER opens any device for writing, NEVER writes to or erases any MTD device.
+
+'use strict';
+
+import * as fs from 'fs';
+import * as digest from 'digest';
+
+const PROC_MTD   = getenv('GW040NS_PROC_MTD')   || '/proc/mtd';
+const DEV_DIR    = getenv('GW040NS_DEV_DIR')    || '/dev';
+const DEVMEM_DEV = getenv('GW040NS_DEVMEM_DEV') || '/dev/mem';
+const DEVMEM_BIN = getenv('GW040NS_DEVMEM_BIN') || 'devmem';
+
+const TOTAL_BLKS    = 1024;    // 128 MiB SPI-NAND / 128 KiB eraseblock
+const POOL_BLKS     = 128;     // 16 MiB bmt_pool (0x07000000..0x08000000)
+const POOL_BASE_BLK = 896;     // TOTAL_BLKS - POOL_BLKS
+const BLK_SIZE      = 131072;  // 128 KiB
+const PAGE_SIZE     = 2048;    // 2 KiB
+const MAX_BMT_SIZE  = 250;
+const MAX_BBT_SIZE  = 250;
+const NEED_VALID    = 81;      // (TOTAL_BLKS * 8) / 100 per stock U-Boot 0x81e177cc
+
+const IOC_MTD_TYPE       = 0x4d; // 'M'
+const IOC_MEMGETBADBLOCK = 11;   // _IOW('M', 11, loff_t)
+
+let fatal_errors = 0;
+
+function eprint(msg) {
+	fs.stderr.write(msg + '\n');
+}
+
+function u16le(buf, off) {
+	return ord(buf, off) | (ord(buf, off + 1) << 8);
+}
+
+function u32le(buf, off) {
+	return ord(buf, off) |
+	       (ord(buf, off + 1) << 8) |
+	       (ord(buf, off + 2) << 16) |
+	       (ord(buf, off + 3) << 24);
+}
+
+function pack_u64_le(v) {
+	return chr(
+		v & 0xff,
+		(v >> 8) & 0xff,
+		(v >> 16) & 0xff,
+		(v >> 24) & 0xff,
+		0, 0, 0, 0
+	);
+}
+
+function read_exact(fh, nbytes) {
+	let chunks = [];
+	let got = 0;
+
+	while (got < nbytes) {
+		let want = nbytes - got;
+		if (want > 65536)
+			want = 65536;
+		let c = fh.read(want);
+		if (c == null)
+			return { data: null, got: got, err: fs.error() || 'I/O error' };
+		let clen = length(c);
+		if (clen == 0)
+			return { data: null, got: got, err: 'unexpected EOF (short read)' };
+		push(chunks, c);
+		got += clen;
+	}
+
+	return { data: join('', chunks), got: got, err: null };
+}
+
+function parse_proc_mtd(path) {
+	let raw = fs.readfile(path);
+	if (raw == null) {
+		eprint(`ERROR: cannot read ${path}: ${fs.error()}`);
+		exit(1);
+	}
+
+	let parts = {};
+	for (let line in split(raw, '\n')) {
+		let m = match(line, /^(mtd[0-9]+):\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+"([^"]+)"/);
+		if (m) {
+			parts[m[4]] = {
+				dev: m[1],
+				size: hex(m[2]),
+				erasesize: hex(m[3]),
+				label: m[4]
+			};
+		}
+	}
+
+	return { raw: raw, parts: parts };
+}
+
+function read_partition_prefix(part, nbytes) {
+	let dev_path = `${DEV_DIR}/${part.dev}`;
+	let fh = fs.open(dev_path, 'r');
+	if (!fh) {
+		eprint(`ERROR: failed to open ${dev_path} (${part.label}): ${fs.error()}`);
+		fatal_errors++;
+		return null;
+	}
+	let r = read_exact(fh, nbytes);
+	fh.close();
+	if (r.err != null || length(r.data) != nbytes) {
+		eprint(`ERROR: failed to read ${nbytes} B from ${dev_path} (${part.label}): got ${r.got} B (${r.err})`);
+		fatal_errors++;
+		return null;
+	}
+	return r.data;
+}
+
+print('=== GW040-NS Read-Only NAND / BMT / Calibration Inspector ===\n');
+
+let mtd_info = parse_proc_mtd(PROC_MTD);
+print(mtd_info.raw);
+if (substr(mtd_info.raw, -1) != '\n')
+	print('\n');
+
+// 1. Read-only SHA-256 verification of critical partitions + calibration / bootflag checks
+print('\n--- Read-Only Partition SHA-256 & Calibration Checks ---\n');
+
+const HASH_TARGETS = [
+	{ label: 'bootloader',  bytes: 524288  }, // 512 KiB
+	{ label: 'romfile',     bytes: 262144  }, // 256 KiB
+	{ label: 'reservearea', bytes: 2097152 }, // first 2 MiB
+	{ label: 'bootflag',    bytes: 131072  }  // 128 KiB
+];
+
+let part_data = {};
+
+for (let t in HASH_TARGETS) {
+	let p = mtd_info.parts[t.label];
+	if (!p) {
+		print(`  [WARN] partition '${t.label}' not present in ${PROC_MTD}\n`);
+		continue;
+	}
+	if (p.size < t.bytes) {
+		eprint(`ERROR: partition '${t.label}' (/dev/${p.dev}) size ${p.size} B < expected ${t.bytes} B`);
+		fatal_errors++;
+		continue;
+	}
+	let data = read_partition_prefix(p, t.bytes);
+	if (data != null) {
+		part_data[t.label] = data;
+		let h = digest.sha256(data);
+		printf('  sha256 %-11s (/dev/%-4s, %7d B) : %s\n', t.label, p.dev, t.bytes, h);
+	}
+}
+
+if (part_data.reservearea != null) {
+	// MT7916 EEPROM chip_id @ +0x04c000 (expected 0x7916 LE)
+	let ee_id = u16le(part_data.reservearea, 0x04c000);
+	printf('  MT7916 EEPROM chip_id @ +0x04c000 : 0x%04x (expected 0x7916)\n', ee_id);
+
+	// EN7571 BoB magic @ +0x140477 + 0x94 = +0x14050b (expected 0x07050701 LE)
+	let bob_magic = u32le(part_data.reservearea, 0x14050b);
+	printf('  EN7571 BoB magic @ +0x140477+0x94 : 0x%08x (expected 0x07050701)\n', bob_magic);
+}
+
+if (part_data.bootflag != null) {
+	let bf = ord(part_data.bootflag, 0);
+	let p = mtd_info.parts.bootflag;
+	printf("  bootflag (/dev/%s @ +0x0)        : 0x%02x ('0'=0x30 Stock, '1'=0x31 OpenWrt)\n", p.dev, bf);
+}
+
+// Release 2 MiB+ buffers before scanning bmt_pool
+part_data = null;
+
+// 1b. Read-only SCU[0x1fb00284] BIT(8) SPI-NAND ECC strap check (when /dev/mem + devmem available)
+// Stock U-Boot 0x81e17b20..0x81e17c98: BIT(8)==0 -> Flash On-Die ECC (compatible with Linux spi-airoha-snfi);
+// BIT(8)==1 -> SNFI HW BCH ECC (INCOMPATIBLE with Linux spi-airoha-snfi -- DO NOT WRITE NAND!).
+function find_executable(bin) {
+	if (index(bin, '/') >= 0)
+		return fs.access(bin, 'x') ? bin : null;
+	let path_env = getenv('PATH') || '/sbin:/usr/sbin:/bin:/usr/bin';
+	for (let dir in split(path_env, ':')) {
+		if (!length(dir))
+			continue;
+		let p = `${dir}/${bin}`;
+		if (fs.access(p, 'x'))
+			return p;
+	}
+	return null;
+}
+
+let devmem_path = find_executable(DEVMEM_BIN);
+if (devmem_path != null && fs.access(DEVMEM_DEV, 'r')) {
+	// Strictly 2-arg read-only devmem invocation (address + width, NEVER a write value)
+	let ph = fs.popen(`"${devmem_path}" 0x1fb00284 32 2>/dev/null`, 'r');
+	let out = ph ? trim(ph.read('all') || '') : '';
+	let rc = ph ? ph.close() : -1;
+	let m = match(out, /^0[xX]([0-9a-fA-F]+)$/);
+	if (rc != 0 || !m) {
+		print(`  [WARN] SCU[0x1fb00284] devmem read returned unexpected output ('${out}', rc=${rc})\n`);
+	} else {
+		let scu_val = hex(m[1]);
+		if ((scu_val & 0x100) != 0) {
+			printf('  SCU[0x1fb00284] SPI-NAND ECC strap : 0x%08x (BIT(8)=1 -> SNFI HW BCH ECC -- CRITICAL: DO NOT WRITE NAND!)\n', scu_val);
+			eprint(`CRITICAL: SCU[0x1fb00284]=0x${sprintf('%08x', scu_val)} has BIT(8)=1 (SNFI HW BCH ECC)! Linux uses Flash On-Die ECC only -- DO NOT WRITE NAND!`);
+			fatal_errors++;
+		} else {
+			printf('  SCU[0x1fb00284] SPI-NAND ECC strap : 0x%08x (BIT(8)=0 -> Flash On-Die ECC, OK)\n', scu_val);
+		}
+	}
+} else {
+	print('  [INFO] devmem or /dev/mem not available; skipped SCU[0x1fb00284] SPI-NAND ECC strap check\n');
+}
+
+// 2. Scan read-only bmt_pool (0x07000000..0x08000000, 128 x 128 KiB blocks)
+let bmt_part = mtd_info.parts.bmt_pool;
+if (!bmt_part) {
+	eprint(`\nERROR: 'bmt_pool' partition not mapped in ${PROC_MTD} -- BMT/RAWB NOT VERIFIED.`);
+	eprint('       Boot the R7 diagnostic RAM-boot initramfs image to inspect vendor BMT/BBT.');
+	exit(1);
+}
+
+if (bmt_part.size != POOL_BLKS * BLK_SIZE) {
+	eprint(`ERROR: bmt_pool (/dev/${bmt_part.dev}) size 0x${sprintf('%x', bmt_part.size)} != expected 16 MiB (0x1000000)`);
+	exit(1);
+}
+
+let bmt_dev = `${DEV_DIR}/${bmt_part.dev}`;
+let bmt_fh = fs.open(bmt_dev, 'r');
+if (!bmt_fh) {
+	eprint(`ERROR: failed to open ${bmt_dev} read-only: ${fs.error()}`);
+	exit(1);
+}
+
+// Compute stock U-Boot bmt_blks (calc_bmt_pool_size @ 0x81e17794):
+// Scans backwards from block 1023 skipping raw-bad blocks (OOB[0] != 0xff) until 81 good blocks found.
+// On regular files (unit tests), MEMGETBADBLOCK returns ENOTTY -> bmt_blks defaults to 81.
+let bmt_blks = NEED_VALID;
+let system_blks = TOTAL_BLKS - bmt_blks;
+let pool_oob_bad_blks = 0;
+let oob_bad_map = {};
+let ioctl_supported = true;
+
+let probe_rc = bmt_fh.ioctl(fs.IOC_DIR_WRITE, IOC_MTD_TYPE, IOC_MEMGETBADBLOCK, pack_u64_le(0));
+if (probe_rc == null) {
+	ioctl_supported = false;
+} else {
+	let valid_from_tail = 0;
+	let tail_stop_blk = -1;
+	for (let pblk = POOL_BLKS - 1; pblk >= 0; pblk--) {
+		let rc = bmt_fh.ioctl(fs.IOC_DIR_WRITE, IOC_MTD_TYPE, IOC_MEMGETBADBLOCK, pack_u64_le(pblk * BLK_SIZE));
+		if (rc == null) {
+			eprint(`ERROR: MEMGETBADBLOCK ioctl failed at pool_blk=${pblk}: ${fs.error()}`);
+			bmt_fh.close();
+			exit(1);
+		}
+		if (rc != 0) {
+			pool_oob_bad_blks++;
+			oob_bad_map[pblk] = true;
+			printf('  [WARN] OOB bad block in bmt_pool: pool_blk=%d (phys_blk=%d, off=0x%08x)\n',
+			       pblk, POOL_BASE_BLK + pblk, (POOL_BASE_BLK + pblk) * BLK_SIZE);
+			continue;
+		}
+		if (tail_stop_blk < 0) {
+			valid_from_tail++;
+			if (valid_from_tail == NEED_VALID)
+				tail_stop_blk = pblk;
+		}
+	}
+	if (tail_stop_blk < 0) {
+		eprint(`ERROR: fewer than ${NEED_VALID} good blocks in bmt_pool (${valid_from_tail} good, ${pool_oob_bad_blks} OOB-bad) -- DO NOT WRITE NAND`);
+		bmt_fh.close();
+		exit(1);
+	}
+	bmt_blks = POOL_BLKS - tail_stop_blk;
+	system_blks = TOTAL_BLKS - bmt_blks;
+}
+
+printf('\n--- Scanning read-only bmt_pool (/dev/%s, blocks %d..%d, bmt_blks=%d, system_blks=%d) ---\n',
+       bmt_part.dev, POOL_BASE_BLK, TOTAL_BLKS - 1, bmt_blks, system_blks);
+
+let blocks_scanned = 0;
+let oob_bad_skipped = 0;
+let read_errors = 0;
+
+let bmt_found = 0;
+let bmt_valid = 0;
+let bmt_invalid = 0;
+let bmt_active_entries = -1;
+let bmt_max_entries = 0;
+
+let bbt_found = 0;
+let bbt_valid = 0;
+let bbt_invalid = 0;
+let bbt_active_bad_blocks = -1;
+let bbt_max_bad_blocks = 0;
+
+for (let blk = 0; blk < POOL_BLKS; blk++) {
+	let phys_blk = POOL_BASE_BLK + blk;
+	let pool_off = blk * BLK_SIZE;
+	let nand_off = phys_blk * BLK_SIZE;
+
+	if (oob_bad_map[blk]) {
+		printf('  [SKIP] pool_blk=%d (phys_blk=%d, off=0x%08x): OOB bad block (MEMGETBADBLOCK=1)\n',
+		       blk, phys_blk, nand_off);
+		oob_bad_skipped++;
+		blocks_scanned++;
+		continue;
+	}
+
+	if (!bmt_fh.seek(pool_off, 0)) {
+		eprint(`ERROR: seek failed at pool_blk=${blk} (phys_blk=${phys_blk}, off=0x${sprintf('%08x', nand_off)}): ${fs.error()}`);
+		read_errors++;
+		break;
+	}
+
+	let r = read_exact(bmt_fh, PAGE_SIZE);
+	if (r.err != null || length(r.data) != PAGE_SIZE) {
+		eprint(`ERROR: bmt_pool read failed at pool_blk=${blk} (phys_blk=${phys_blk}, off=0x${sprintf('%08x', nand_off)}): got ${r.got}/${PAGE_SIZE} B (${r.err})`);
+		read_errors++;
+		if (r.err == 'unexpected EOF (short read)')
+			break;
+		continue;
+	}
+
+	blocks_scanned++;
+	let pg = r.data;
+	let sig3 = substr(pg, 0, 3);
+	let sig4 = substr(pg, 0, 4);
+
+	if (sig3 == 'BMT') {
+		bmt_found++;
+		let ver        = ord(pg, 3);
+		let bad_count  = ord(pg, 4);
+		let sz         = ord(pg, 5);
+		let stored_chk = ord(pg, 6);
+
+		printf('  [FOUND BMT] pool_blk=%d (phys_blk=%d, off=0x%08x)\n', blk, phys_blk, nand_off);
+		printf('              version=%d bad_count=%d entries=%d stored_checksum=0x%02x\n',
+		       ver, bad_count, sz, stored_chk);
+
+		let ok = true;
+
+		if (ver != 1) {
+			eprint(`ERROR: invalid BMT version=${ver} at pool_blk=${blk} (expected 1)`);
+			ok = false;
+		}
+		if (sz > MAX_BMT_SIZE || sz > bmt_blks) {
+			eprint(`ERROR: invalid BMT entries=${sz} at pool_blk=${blk} (max bmt_blks=${bmt_blks}, cap=${MAX_BMT_SIZE})`);
+			ok = false;
+		}
+
+		// Stock U-Boot bmt_checksum (@ 0x81e12d00 & 0x81e13524):
+		// u8 sum = (version + size + sum(buf[20 .. 20 + bmt_blks*4 - 1])) & 0xFF
+		let calc_chk = (ver + sz) & 0xff;
+		let table_bytes = bmt_blks * 4;
+		for (let i = 0; i < table_bytes; i++)
+			calc_chk = (calc_chk + ord(pg, 20 + i)) & 0xff;
+
+		printf('              checksum=0x%02x (computed=0x%02x over %d*4 B: %s)\n',
+		       stored_chk, calc_chk, bmt_blks, calc_chk == stored_chk ? 'OK' : 'MISMATCH');
+
+		if (calc_chk != stored_chk) {
+			eprint(`ERROR: BMT checksum MISMATCH at pool_blk=${blk} (stored=0x${sprintf('%02x', stored_chk)}, computed=0x${sprintf('%02x', calc_chk)})`);
+			ok = false;
+		}
+
+		if (ok) {
+			if (sz > 0) {
+				print('              Remapped entries (logical_blk -> phys_blk):\n');
+				for (let i = 0; i < sz; i++) {
+					let eoff = 20 + i * 4;
+					let from_blk = u16le(pg, eoff);
+					let to_blk   = u16le(pg, eoff + 2);
+					printf('                entry[%d]: %d -> %d\n', i, from_blk, to_blk);
+					if (from_blk >= TOTAL_BLKS || to_blk < system_blks || to_blk >= TOTAL_BLKS) {
+						eprint(`ERROR: out-of-range BMT entry[${i}] at pool_blk=${blk} (from=${from_blk}, to=${to_blk}, system_blks=${system_blks}, total_blks=${TOTAL_BLKS})`);
+						ok = false;
+					}
+				}
+			} else {
+				print('              (0 BMT remap entries; RAWB/BBT must also be verified before assuming linear 1:1)\n');
+			}
+		} else {
+			print('              (entries ignored: invalid header/checksum)\n');
+		}
+
+		if (ok) {
+			bmt_valid++;
+			// U-Boot parse_bmt scans descending from block 1023, so highest phys_blk is active
+			bmt_active_entries = sz;
+			if (sz > bmt_max_entries)
+				bmt_max_entries = sz;
+		} else {
+			bmt_invalid++;
+		}
+	} else if (sig4 == 'RAWB') {
+		bbt_found++;
+		let stored_chk = u32le(pg, 4);
+		let ver        = ord(pg, 8);
+		let sz         = ord(pg, 9);
+
+		printf('  [FOUND RAWB/BBT] pool_blk=%d (phys_blk=%d, off=0x%08x)\n', blk, phys_blk, nand_off);
+		printf('                   version=%d bad_blocks=%d stored_checksum=0x%08x\n',
+		       ver, sz, stored_chk);
+
+		let ok = true;
+
+		if (ver != 1) {
+			eprint(`ERROR: invalid RAWB/BBT version=${ver} at pool_blk=${blk} (expected 1)`);
+			ok = false;
+		}
+		if (sz > MAX_BBT_SIZE) {
+			eprint(`ERROR: invalid RAWB/BBT bad_blocks=${sz} at pool_blk=${blk} (max ${MAX_BBT_SIZE})`);
+			ok = false;
+		}
+
+		// Stock U-Boot bbt_checksum (@ 0x81e12c10 & 0x81e12db0):
+		// u16 sum = (version + size + sum(buf[12 .. 511])) & 0xFFFF, stored in u32 LE at +4
+		let calc_chk = (ver + sz) & 0xffff;
+		for (let i = 0; i < MAX_BBT_SIZE * 2; i++)
+			calc_chk = (calc_chk + ord(pg, 12 + i)) & 0xffff;
+
+		printf('                   checksum=0x%08x (computed=0x%04x over 500 B: %s)\n',
+		       stored_chk, calc_chk, calc_chk == stored_chk ? 'OK' : 'MISMATCH');
+
+		if (calc_chk != stored_chk) {
+			eprint(`ERROR: RAWB/BBT checksum MISMATCH at pool_blk=${blk} (stored=0x${sprintf('%08x', stored_chk)}, computed=0x${sprintf('%04x', calc_chk)})`);
+			ok = false;
+		}
+
+		if (ok) {
+			for (let i = 0; i < sz; i++) {
+				let bb = u16le(pg, 12 + i * 2);
+				printf('                     bad_blk[%d]: %d (off=0x%08x)\n', i, bb, bb * BLK_SIZE);
+				if (bb >= system_blks) {
+					eprint(`ERROR: out-of-range RAWB bad_blk[${i}]=${bb} at pool_blk=${blk} (>= system_blks=${system_blks})`);
+					ok = false;
+				}
+			}
+		} else {
+			print('                   (entries ignored: invalid header/checksum)\n');
+		}
+
+		if (ok) {
+			bbt_valid++;
+			// U-Boot parse_bbt scans ascending from system_blks, so first valid RAWB is active
+			if (bbt_active_bad_blocks < 0)
+				bbt_active_bad_blocks = sz;
+			if (sz > bbt_max_bad_blocks)
+				bbt_max_bad_blocks = sz;
+		} else {
+			bbt_invalid++;
+		}
+	}
+}
+
+bmt_fh.close();
+
+printf('\n--- Summary ---\n');
+printf('  blocks_scanned : %d/%d (oob_bad_skipped=%d, read_errors=%d, pool_oob_bad=%d, ioctl=%s)\n',
+       blocks_scanned, POOL_BLKS, oob_bad_skipped, read_errors, pool_oob_bad_blks, ioctl_supported ? 'yes' : 'n/a');
+printf('  BMT tables     : found=%d valid=%d invalid=%d active_entries=%d\n',
+       bmt_found, bmt_valid, bmt_invalid, bmt_active_entries);
+printf('  RAWB/BBT tables: found=%d valid=%d invalid=%d active_bad_blocks=%d\n',
+       bbt_found, bbt_valid, bbt_invalid, bbt_active_bad_blocks);
+
+// Fail-closed verdict evaluation
+if (blocks_scanned != POOL_BLKS || read_errors > 0 || fatal_errors > 0) {
+	eprint(`ERROR: Incomplete or failed NAND scan (${blocks_scanned}/${POOL_BLKS} bmt_pool blocks, ${read_errors} bmt_pool read errors, ${fatal_errors} partition read errors) -- DO NOT WRITE NAND`);
+	exit(1);
+}
+
+if (bmt_invalid > 0 || bbt_invalid > 0) {
+	eprint(`ERROR: Invalid/corrupt BMT or RAWB/BBT header/checksum detected (bmt_invalid=${bmt_invalid}, bbt_invalid=${bbt_invalid}) -- DO NOT WRITE NAND`);
+	exit(1);
+}
+
+if (bmt_valid == 0 || bbt_valid == 0) {
+	eprint(`ERROR: Missing valid BMT or RAWB/BBT table (bmt_valid=${bmt_valid}, bbt_valid=${bbt_valid}) -- linear 1:1 mapping NOT proven -- DO NOT WRITE NAND`);
+	exit(1);
+}
+
+if (bmt_active_entries > 0 || bmt_max_entries > 0 || bbt_active_bad_blocks > 0 || bbt_max_bad_blocks > 0 || pool_oob_bad_blks > 0) {
+	eprint(`WARNING: Active bad blocks or BMT remapping present (BMT entries=${bmt_max_entries}, RAWB bad_blocks=${bbt_max_bad_blocks}, bmt_pool OOB bad=${pool_oob_bad_blks}) -- NOT linear 1:1 -- DO NOT WRITE NAND!`);
+	exit(1);
+}
+
+print('VERDICT: LINEAR 1:1 CANDIDATE (valid BMT entries=0 + valid RAWB bad_blocks=0, checksums OK, 128/128 blocks verified)\n');
+print('=== Inspection complete (0 writes performed) ===\n');
+exit(0);

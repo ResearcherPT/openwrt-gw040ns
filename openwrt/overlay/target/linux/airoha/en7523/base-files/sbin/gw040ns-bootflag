@@ -1,0 +1,311 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Safe A/B bootflag switcher for VNPT iGate GW040-NS.
+# Operates ONLY on the isolated single 128 KiB "bootflag" eraseblock (0x06fc0000),
+# using full 128 KiB read-modify-write + byte-for-byte cmp verification so no
+# other byte in the eraseblock can ever be lost, and never touches read-only
+# "reservearea" (MT7916 EEPROM / EN7571 BoB calibration).
+#
+# Safety hardening (v1.0.3):
+#   Whenever running on R7/R8 RAM-boot (initramfs) or when the 'bootflag' MTD
+#   partition is marked read-only by the kernel/DTB, enforces strict status-only
+#   mode and hard-refuses any set/toggle/write operation before touching flash.
+#
+# SCOPE (R10-03): this tool guards A/B slot switching performed *under OpenWrt*.
+# It CANNOT guard the first-install flash done from VNPT stock firmware / U-Boot
+# (e.g. a raw 'mtd writeflash'), which runs outside OpenWrt entirely. First
+# install integrity relies on the HDR2+FIT verification in platform.sh and on
+# correct DTS partition offsets, not on this script.
+
+set -eu
+
+PROC_MTD="${GW040NS_PROC_MTD:-/proc/mtd}"
+PROC_MOUNTS="${GW040NS_PROC_MOUNTS:-/proc/mounts}"
+SYS_MTD_DIR="${GW040NS_SYS_MTD_DIR:-/sys/class/mtd}"
+DEV_DIR="${GW040NS_DEV_DIR:-/dev}"
+RAMBOOT_MARKER="${GW040NS_RAMBOOT_MARKER:-/etc/gw040ns-ramboot}"
+MTD_BIN="${GW040NS_MTD_BIN:-mtd}"
+
+BLK_SIZE=131072
+BOOTFLAG_OFFSET=$((0x06fc0000)) # expected absolute flash offset of the 'bootflag' eraseblock
+MTD_WRITEABLE_FLAG=1024 # 0x400 from <mtd/mtd-abi.h>
+
+if [ ! -r "$PROC_MTD" ]; then
+	echo "ERROR: cannot read $PROC_MTD" >&2
+	exit 1
+fi
+
+PART=$(awk -F: '$2 ~ /"bootflag"/ {print $1}' "$PROC_MTD")
+if [ -z "$PART" ]; then
+	echo "ERROR: 'bootflag' MTD partition not found in $PROC_MTD" >&2
+	exit 1
+fi
+DEV="$DEV_DIR/$PART"
+
+TMP_DIR=$(mktemp -d /tmp/gw040ns-bootflag.XXXXXX)
+TMP_BYTE="$TMP_DIR/byte0.bin"
+TMP_ORIG="$TMP_DIR/orig.bin"
+TMP_MOD="$TMP_DIR/mod.bin"
+TMP_CHK="$TMP_DIR/chk.bin"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+RO_REASON=""
+
+check_readonly_mode() {
+	RO_REASON=""
+
+	# 1. Explicit ramboot marker file or environment override
+	if [ "${GW040NS_RAMBOOT:-0}" = "1" ] || [ -e "$RAMBOOT_MARKER" ]; then
+		RO_REASON="ramboot marker present"
+		return 0
+	fi
+
+	# 2. R7/R8 RAM-boot DTB exposes read-only 'bmt_pool' partition
+	if awk -F: '$2 ~ /"bmt_pool"/ {found=1} END {exit !found}' "$PROC_MTD"; then
+		RO_REASON="R7 RAM-boot DTS active (bmt_pool present in $PROC_MTD)"
+		return 0
+	fi
+
+	# 3. Kernel MTD sysfs flags: MTD_WRITEABLE (0x400) must be set
+	if [ -r "$SYS_MTD_DIR/$PART/flags" ]; then
+		local flags_raw flags_val
+		flags_raw=$(cat "$SYS_MTD_DIR/$PART/flags" 2>/dev/null || true)
+		if [ -z "$flags_raw" ]; then
+			RO_REASON="unreadable MTD flags in $SYS_MTD_DIR/$PART/flags"
+			return 0
+		fi
+		flags_val=$((flags_raw))
+		if [ $((flags_val & MTD_WRITEABLE_FLAG)) -eq 0 ]; then
+			RO_REASON="$PART is kernel read-only (flags=$flags_raw, MTD_WRITEABLE not set)"
+			return 0
+		fi
+	fi
+
+	# 4. Initramfs rootfs detection (no persistent overlay/squashfs/jffs2/ubifs on '/')
+	if [ -r "$PROC_MOUNTS" ]; then
+		local real_root
+		real_root=$(awk '($2 == "/") && ($3 != "rootfs") && ($3 != "tmpfs") {print $3}' "$PROC_MOUNTS")
+		if [ -z "$real_root" ]; then
+			RO_REASON="running on initramfs/RAM-boot rootfs ($PROC_MOUNTS)"
+			return 0
+		fi
+	fi
+
+	# 5. Device node write permission check
+	if [ ! -w "$DEV" ]; then
+		RO_REASON="$DEV is not writable"
+		return 0
+	fi
+
+	return 1
+}
+
+read_flag() {
+	rm -f "$TMP_BYTE"
+	if ! dd if="$DEV" of="$TMP_BYTE" bs=1 count=1 2>/dev/null; then
+		return 1
+	fi
+	if [ "$(wc -c < "$TMP_BYTE")" -ne 1 ]; then
+		return 1
+	fi
+	hexdump -v -e '1/1 "%02x"' "$TMP_BYTE"
+}
+
+write_flag() {
+	local val="$1"
+	local hex="$2"
+
+	if check_readonly_mode; then
+		echo "ERROR: Refusing bootflag write in read-only / RAM-boot mode ($RO_REASON). Status-only mode enforced." >&2
+		exit 1
+	fi
+
+	# Verify partition size and eraseblock size are BOTH exact 128 KiB (0x20000)
+	local part_hex erase_hex part_bytes erase_bytes
+	part_hex=$(awk -F: '$2 ~ /"bootflag"/ {print $2}' "$PROC_MTD" | awk '{print $1}')
+	erase_hex=$(awk -F: '$2 ~ /"bootflag"/ {print $2}' "$PROC_MTD" | awk '{print $2}')
+	part_bytes=$((0x$part_hex))
+	erase_bytes=$((0x$erase_hex))
+	if [ "$part_bytes" -ne "$BLK_SIZE" ]; then
+		echo "ERROR: bootflag partition size $part_bytes B != isolated 128 KiB ($BLK_SIZE B)" >&2
+		exit 1
+	fi
+	if [ "$erase_bytes" -ne "$BLK_SIZE" ]; then
+		echo "ERROR: bootflag eraseblock size $erase_bytes B != 128 KiB ($BLK_SIZE B)" >&2
+		exit 1
+	fi
+
+	# Verify the ABSOLUTE partition offset == 0x06fc0000 (partition identity).
+	# /proc/mtd carries no offsets, so confirm it via sysfs. This catches a
+	# mis-mapped DTS directly -- by name + offset + size + erasesize together --
+	# rather than relying only on the byte-0 heuristic below. If sysfs does not
+	# expose the offset, fall back to the size/erasesize + byte-0 guards.
+	local off_raw off_val
+	if [ -r "$SYS_MTD_DIR/$PART/offset" ]; then
+		off_raw=$(cat "$SYS_MTD_DIR/$PART/offset" 2>/dev/null || true)
+		off_val=$((${off_raw:-0}))
+		if [ "$off_val" -ne "$BOOTFLAG_OFFSET" ]; then
+			if [ "${GW040NS_FORCE:-0}" = "1" ]; then
+				echo "WARNING: bootflag offset $off_raw != 0x06fc0000; writing anyway (GW040NS_FORCE=1)." >&2
+			else
+				echo "ERROR: refusing write -- 'bootflag' offset=${off_raw:-?} ($off_val), expected 0x06fc0000 ($BOOTFLAG_OFFSET)." >&2
+				echo "       The 'bootflag' partition is mapped to the wrong flash offset; aborting" >&2
+				echo "       to avoid corrupting the wrong eraseblock. Verify the DTS/mtd layout." >&2
+				exit 1
+			fi
+		fi
+	elif [ "${GW040NS_FORCE:-0}" = "1" ]; then
+		echo "WARNING: $SYS_MTD_DIR/$PART/offset unreadable; writing anyway (GW040NS_FORCE=1)." >&2
+	else
+		# R10-03: this device exposes mtd offsets, so an absent offset is
+		# unexpected -- refuse rather than fall back to the weaker byte-0
+		# heuristic. Set GW040NS_FORCE=1 to override after manual verification.
+		echo "ERROR: refusing write -- cannot verify 'bootflag' offset ($SYS_MTD_DIR/$PART/offset unreadable)." >&2
+		echo "       Confirm the partition maps to 0x06fc0000, or set GW040NS_FORCE=1 to override." >&2
+		exit 1
+	fi
+
+	# 1. Read the ENTIRE 128 KiB eraseblock
+	if ! dd if="$DEV" of="$TMP_ORIG" bs="$BLK_SIZE" count=1 2>/dev/null; then
+		echo "ERROR: failed to read 128 KiB eraseblock from $DEV" >&2
+		exit 1
+	fi
+	if [ "$(wc -c < "$TMP_ORIG")" -ne "$BLK_SIZE" ]; then
+		echo "ERROR: short read from $DEV (expected $BLK_SIZE B)" >&2
+		exit 1
+	fi
+
+	# 1b. Sanity-guard the CURRENT content before writing. A real bootflag
+	# byte 0 is only ever 0x30 (stock), 0x31 (OpenWrt) or 0xff (erased/fresh).
+	# Any other value means the 'bootflag' MTD partition is mapped to
+	# unexpected flash content -- most likely a wrong partition offset in the
+	# DTS landing on real data -- so refuse rather than corrupt the wrong
+	# block (which could be hard to recover). Covers every write path
+	# (stock/openwrt/set/toggle), not just toggle. Set GW040NS_FORCE=1 to
+	# override ONLY after verifying the offset against the device's /proc/mtd.
+	local cur0
+	cur0=$(hexdump -v -e '1/1 "%02x"' -n 1 "$TMP_ORIG" 2>/dev/null)
+	case "$cur0" in
+		30|31) : ;;
+		ff) echo "NOTICE: bootflag byte is 0xff (erased/fresh); proceeding." >&2 ;;
+		*)
+			if [ "${GW040NS_FORCE:-0}" = "1" ]; then
+				echo "WARNING: bootflag byte 0x${cur0:-??} is non-standard; writing anyway (GW040NS_FORCE=1)." >&2
+			else
+				echo "ERROR: refusing write -- 'bootflag' byte 0 = 0x${cur0:-??}, not a valid flag (0x30/0x31/0xff)." >&2
+				echo "       The 'bootflag' partition may map to the wrong flash offset." >&2
+				echo "       Verify /proc/mtd offsets on the device, or set GW040NS_FORCE=1 to override." >&2
+				exit 1
+			fi
+			;;
+	esac
+
+	# 2. Patch ONLY byte 0 while preserving bytes 1..131071 intact
+	printf "%s" "$val" > "$TMP_MOD"
+	if ! dd if="$TMP_ORIG" bs=1 skip=1 count=2047 >> "$TMP_MOD" 2>/dev/null; then
+		echo "ERROR: failed to copy head tail-bytes during RMW" >&2
+		exit 1
+	fi
+	if ! dd if="$TMP_ORIG" bs=2048 skip=1 count=63 >> "$TMP_MOD" 2>/dev/null; then
+		echo "ERROR: failed to copy remaining pages during RMW" >&2
+		exit 1
+	fi
+	if [ "$(wc -c < "$TMP_MOD")" -ne "$BLK_SIZE" ]; then
+		echo "ERROR: patched buffer size mismatch (expected $BLK_SIZE B)" >&2
+		exit 1
+	fi
+
+	# 3. Write full 128 KiB eraseblock back to 'bootflag'
+	if ! "$MTD_BIN" write "$TMP_MOD" bootflag; then
+		echo "ERROR: mtd write failed on bootflag ($DEV)" >&2
+		exit 1
+	fi
+
+	# 4. Read back entire 128 KiB eraseblock and compare byte-for-byte
+	if ! dd if="$DEV" of="$TMP_CHK" bs="$BLK_SIZE" count=1 2>/dev/null; then
+		echo "ERROR: post-write readback failed on $DEV!" >&2
+		exit 1
+	fi
+	if [ "$(wc -c < "$TMP_CHK")" -ne "$BLK_SIZE" ]; then
+		echo "ERROR: post-write short readback on $DEV!" >&2
+		exit 1
+	fi
+	if ! cmp -s "$TMP_MOD" "$TMP_CHK"; then
+		echo "ERROR: full 128 KiB eraseblock verify FAILED on $DEV!" >&2
+		exit 1
+	fi
+
+	local got
+	if ! got=$(read_flag); then
+		echo "ERROR: byte-0 verify read failed on $DEV" >&2
+		exit 1
+	fi
+	if [ "$got" != "$hex" ]; then
+		echo "ERROR: byte-0 verify failed (expected 0x$hex, read 0x$got)" >&2
+		exit 1
+	fi
+	echo "OK: bootflag set to '$val' (0x$got) on $DEV (full 128 KiB RMW + cmp verified). Run 'reboot' to switch slot."
+}
+
+CMD="${1:-status}"
+
+if [ "$CMD" = "status" ]; then
+	if ! cur=$(read_flag); then
+		echo "ERROR: failed to read bootflag byte from $DEV" >&2
+		exit 1
+	fi
+	case "$cur" in
+		30) echo "bootflag=0 (0x30) -> Slot A: Stock VNPT (tclinux)" ;;
+		31) echo "bootflag=1 (0x31) -> Slot B: OpenWrt (tclinux_slave)" ;;
+		*)  echo "bootflag=0x$cur -> non-standard (U-Boot defaults to Slot A Stock)" ;;
+	esac
+	if check_readonly_mode; then
+		echo "mode=status-only (writes blocked: $RO_REASON)"
+	else
+		echo "mode=writable (sysupgrade)"
+	fi
+	exit 0
+fi
+
+# Hard-refuse ANY non-status invocation immediately in read-only / RAM-boot mode
+if check_readonly_mode; then
+	echo "ERROR: Refusing '$CMD' in read-only / RAM-boot mode ($RO_REASON). Status-only mode enforced." >&2
+	exit 1
+fi
+
+case "$CMD" in
+	stock|0)
+		write_flag "0" "30"
+		;;
+	openwrt|1)
+		write_flag "1" "31"
+		;;
+	toggle)
+		if ! cur=$(read_flag); then
+			echo "ERROR: failed to read current bootflag byte from $DEV" >&2
+			exit 1
+		fi
+		case "$cur" in
+			30) write_flag "1" "31" ;;
+			31) write_flag "0" "30" ;;
+			*)
+				echo "ERROR: refusing toggle on non-standard bootflag byte 0x$cur (specify 'stock' or 'openwrt' explicitly)" >&2
+				exit 1
+				;;
+		esac
+		;;
+	set)
+		case "${2:-}" in
+			stock|0)   write_flag "0" "30" ;;
+			openwrt|1) write_flag "1" "31" ;;
+			*)
+				echo "Usage: $0 [status|stock|openwrt|toggle|set <stock|openwrt|0|1>]" >&2
+				exit 1
+				;;
+		esac
+		;;
+	*)
+		echo "Usage: $0 [status|stock|openwrt|toggle|set <stock|openwrt|0|1>]" >&2
+		exit 1
+		;;
+esac
